@@ -28,6 +28,8 @@ const CONTAINERS: &str = "html,body,ul,ol,table,thead,tbody,tfoot,tr";
 const INLINES: &str = "b,strong,i,em,span,br";
 pub const WHITESPACE: &str = "html-collapse-1";
 pub const MEDIA_TYPE: &str = "text/html;charset=utf-8";
+pub const EML_MEDIA_TYPE: &str = "message/rfc822";
+pub const MHTML_MEDIA_TYPE: &str = "multipart/related";
 pub const ROLE: &str = "user_provided_html";
 pub const OFFSET_UNIT: &str = "unicode_scalar_in_original_html_utf8";
 pub const MAX_HTML_BYTES: u64 = 65_536;
@@ -54,6 +56,11 @@ pub fn submit_html(req: HtmlRequest) -> Report {
         }),
         Err(fail) => as_html(super::note_uncommitted(fail).into_report()),
     }
+}
+
+#[allow(dead_code)]
+pub fn submit_email(req: HtmlRequest) -> Report {
+    submit_html(req)
 }
 
 fn as_html(mut report: Report) -> Report {
@@ -94,8 +101,23 @@ fn submit_inner(req: HtmlRequest) -> Result<Value, Fail> {
     } else {
         MAX_HTML_BYTES
     };
-    let (bytes, decoded_text, is_plain_utf8) =
-        read_html(&req.source, max_bytes, session.vault_format >= 6)?;
+    let bytes = read_raw_source_bytes(&req.source, max_bytes)?;
+    let email_media_type = if session.vault_format >= 6 {
+        detect_email_media_type(&req.source, &bytes)
+    } else {
+        None
+    };
+    let (decoded_text, is_plain_utf8, media_type) = if let Some(email_mt) = email_media_type {
+        (None, false, email_mt)
+    } else {
+        let Some((decoded, is_plain)) = decode_html_bytes(&bytes, session.vault_format >= 6) else {
+            return Err(Fail::new(EXIT_REJECTED, "Rejected", "invalid_utf8")
+                .extra("bytes_read", json!(bytes.len()))
+                .extra("preservation", json!(NOT_PRESERVED))
+                .extra("new_effect", json!(false)));
+        };
+        (Some(decoded), is_plain, MEDIA_TYPE)
+    };
     let hash = sha256_bytes(&bytes);
     if let Some(source) = store::source_by_hash_with_cipher(
         &session.conn,
@@ -108,12 +130,12 @@ fn submit_inner(req: HtmlRequest) -> Result<Value, Fail> {
         confirm_object(&session.root, &source, &session.cipher)?;
         return persist_reuse(&session, &req, &source, &hash);
     }
-    let mut journal = start_journal(&session.root, &req, &session.cipher)?;
+    let mut journal = start_journal(&session.root, &req, media_type, &session.cipher)?;
     let key = logical_key(&hash);
     journal.content_sha256 = Some(hash.clone());
     journal.byte_length = Some(bytes.len() as i64);
     journal.payload_fingerprint = Some(key.clone());
-    journal.media_type = Some(MEDIA_TYPE.into());
+    journal.media_type = Some(media_type.into());
     journal::write_with_cipher(&session.root, &journal, &session.cipher)?;
     let object = match place_object(&session, &bytes, &hash, &mut journal) {
         Ok(object) => object,
@@ -129,7 +151,17 @@ fn submit_inner(req: HtmlRequest) -> Result<Value, Fail> {
     };
     journal.state = "object_ready".into();
     journal::write_with_cipher(&session.root, &journal, &session.cipher)?;
-    let (prepared, hints) = extract_for_session(&decoded_text, session.vault_format, is_plain_utf8);
+    let (prepared, hints) = if email_media_type.is_some() {
+        let real = crate::real_extract::extract_real_email_bytes(&bytes);
+        let hints = real.hints.clone();
+        (real_extraction_to_prepared(real), hints)
+    } else {
+        extract_for_session(
+            decoded_text.as_deref().unwrap_or(""),
+            session.vault_format,
+            is_plain_utf8,
+        )
+    };
     let committed = match commit(
         &session,
         &req,
@@ -137,6 +169,7 @@ fn submit_inner(req: HtmlRequest) -> Result<Value, Fail> {
         &object,
         &hash,
         &key,
+        media_type,
         &prepared,
         &hints,
     ) {
@@ -171,11 +204,7 @@ fn submit_inner(req: HtmlRequest) -> Result<Value, Fail> {
     }
 }
 
-fn read_html(
-    path: &Path,
-    max_bytes: u64,
-    allow_non_utf8: bool,
-) -> Result<(Vec<u8>, String, bool), Fail> {
+fn read_raw_source_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Fail> {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
@@ -214,89 +243,37 @@ fn read_html(
             .extra("preservation", json!(NOT_PRESERVED))
             .extra("new_effect", json!(false)));
     }
-    let Some((decoded, is_plain_utf8)) = decode_html_bytes(&bytes, allow_non_utf8) else {
-        return Err(Fail::new(EXIT_REJECTED, "Rejected", "invalid_utf8")
-            .extra("bytes_read", json!(bytes.len()))
-            .extra("preservation", json!(NOT_PRESERVED))
-            .extra("new_effect", json!(false)));
-    };
-    Ok((bytes, decoded, is_plain_utf8))
+    Ok(bytes)
 }
 
-pub(crate) fn decode_html_bytes(bytes: &[u8], allow_non_utf8: bool) -> Option<(String, bool)> {
+fn detect_email_media_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    let sniffed = crate::mime::looks_like_eml_or_mhtml(bytes)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mhtml" | "mht") => Some(MHTML_MEDIA_TYPE),
+        Some("eml") => Some(EML_MEDIA_TYPE),
+        _ if sniffed == MHTML_MEDIA_TYPE => Some(MHTML_MEDIA_TYPE),
+        _ => Some(EML_MEDIA_TYPE),
+    }
+}
+
+pub fn decode_html_bytes(bytes: &[u8], allow_non_utf8: bool) -> Option<(String, bool)> {
     if !allow_non_utf8 {
         let text = std::str::from_utf8(bytes).ok()?;
         return Some((text.to_string(), true));
     }
-    // Format 6+: UTF-16LE / UTF-16BE BOM
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
-            return None;
-        }
-        let (decoded, _, had_errors) = encoding_rs::UTF_16LE.decode(bytes);
-        if had_errors || is_binary_html_text(&decoded, true) {
-            return None;
-        }
-        return Some((decoded.trim_start_matches('\u{feff}').to_string(), false));
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
-            return None;
-        }
-        let (decoded, _, had_errors) = encoding_rs::UTF_16BE.decode(bytes);
-        if had_errors || is_binary_html_text(&decoded, true) {
-            return None;
-        }
-        return Some((decoded.trim_start_matches('\u{feff}').to_string(), false));
-    }
-    // Reject NUL bytes in non-UTF-16 inputs so binary files are not accepted as HTML
-    if bytes.contains(&0) {
-        return None;
-    }
-    // UTF-8 BOM
-    if let Some(stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        if let Ok(s) = std::str::from_utf8(stripped) {
-            if is_binary_html_text(s, false) {
-                return None;
-            }
-            return Some((s.to_string(), false));
-        }
-    }
-    // Clean UTF-8
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        if is_binary_html_text(s, false) {
-            return None;
-        }
-        return Some((s.to_string(), true));
-    }
-    // GB18030 / GBK fallback for legacy Chinese HTML invoices/emails
-    let (decoded, _, had_errors) = encoding_rs::GB18030.decode(bytes);
-    if had_errors || is_binary_html_text(&decoded, true) {
-        return None;
-    }
-    Some((decoded.into_owned(), false))
+    crate::html_dom::decode_html_bytes_general(bytes)
 }
 
-fn is_binary_html_text(text: &str, strict_controls: bool) -> bool {
-    let mut total = 0usize;
-    let mut bad_controls = 0usize;
-    for ch in text.chars() {
-        if ch == '\0' {
-            return true;
-        }
-        total += 1;
-        let code = ch as u32;
-        if (code < 0x20 && !matches!(ch, '\t' | '\n' | '\r' | '\u{000c}')) || code == 0x7F {
-            bad_controls += 1;
-            if strict_controls {
-                return true;
-            }
-        }
-    }
-    total == 0 || (bad_controls > 0 && bad_controls * 20 >= total)
-}
-
-fn start_journal(root: &Path, req: &HtmlRequest, cipher: &VaultCipher) -> Result<Journal, Fail> {
+fn start_journal(
+    root: &Path,
+    req: &HtmlRequest,
+    media_type: &str,
+    cipher: &VaultCipher,
+) -> Result<Journal, Fail> {
     let display = req
         .source
         .file_name()
@@ -317,7 +294,7 @@ fn start_journal(root: &Path, req: &HtmlRequest, cipher: &VaultCipher) -> Result
         }),
         display_name: Some(display),
         external_path: Some(req.source.display().to_string()),
-        media_type: Some(MEDIA_TYPE.into()),
+        media_type: Some(media_type.into()),
         occurrence_id: Some(ids::random_id("occ_").map_err(|err| io_fail(err, "random"))?),
         object_id: None,
         content_sha256: None,
@@ -449,7 +426,7 @@ fn persist_reuse(
     hash: &str,
 ) -> Result<Value, Fail> {
     let key = logical_key(hash);
-    let mut journal = start_journal(&session.root, req, &session.cipher)?;
+    let mut journal = start_journal(&session.root, req, &source.media_type, &session.cipher)?;
     journal.content_sha256 = Some(hash.to_string());
     journal.byte_length = Some(source.byte_length);
     journal.payload_fingerprint = Some(key.clone());
@@ -530,7 +507,7 @@ fn persist_reuse(
             &session.cipher,
         )
         .map_err(|err| db_fail(err, "insert_command"))?;
-        let canonical = html_canonical(hash, &key, "reused");
+        let canonical = html_canonical(hash, &key, &source.media_type, "reused");
         super::decide::insert_receipt(&tx, &req.command_id, &canonical, &encoded, &session.cipher)?;
         tx.commit().map_err(|err| db_fail(err, "commit"))?;
         if let Some(map) = body.as_object_mut() {
@@ -679,6 +656,7 @@ fn commit(
     object: &ObjectRow,
     hash: &str,
     key: &str,
+    media_type: &str,
     prepared: &Prepared,
     hints: &crate::real_extract::ExtractedHints,
 ) -> Result<Value, Fail> {
@@ -702,7 +680,7 @@ fn commit(
             object_id: object.object_id.clone(),
             content_sha256: hash.into(),
             byte_length: object.byte_length,
-            media_type: MEDIA_TYPE.into(),
+            media_type: media_type.into(),
             user_marker: None,
         },
         &session.cipher,
@@ -748,7 +726,7 @@ fn commit(
             object.object_id,
             stored_sv_hash,
             object.byte_length,
-            MEDIA_TYPE,
+            media_type,
             ROLE
         ],
     )
@@ -894,6 +872,7 @@ fn commit(
         &object.object_id,
         hash,
         key,
+        media_type,
         &run_id,
         prepared,
         &candidate_ids,
@@ -914,7 +893,7 @@ fn commit(
         &session.cipher,
     )
     .map_err(|err| db_fail(err, "insert_command"))?;
-    let canonical = html_canonical(hash, key, prepared.status);
+    let canonical = html_canonical(hash, key, media_type, prepared.status);
     super::decide::insert_receipt(&tx, &req.command_id, &canonical, &encoded, &session.cipher)?;
     tx.commit().map_err(|err| db_fail(err, "commit"))?;
     body.as_object_mut()
@@ -932,6 +911,7 @@ fn receipt(
     object_id: &str,
     hash: &str,
     key: &str,
+    media_type: &str,
     run_id: &str,
     prepared: &Prepared,
     candidate_ids: &[String],
@@ -950,7 +930,7 @@ fn receipt(
     body.insert("content_sha256".into(), json!(hash));
     body.insert("hash_alg".into(), json!("sha256"));
     body.insert("byte_length".into(), json!(journal.byte_length));
-    body.insert("media_type".into(), json!(MEDIA_TYPE));
+    body.insert("media_type".into(), json!(media_type));
     body.insert("role".into(), json!(ROLE));
     body.insert("logical_key".into(), json!(key));
     body.insert("run_id".into(), json!(run_id));
@@ -1046,9 +1026,9 @@ fn hit_locator(version_id: &str, hash: &str, hit: &Hit) -> Value {
     })
 }
 
-fn html_canonical(hash: &str, key: &str, status: &str) -> String {
+fn html_canonical(hash: &str, key: &str, media_type: &str, status: &str) -> String {
     format!(
-        "{}\nhtml\ncontent_sha256={hash}\nmedia_type={MEDIA_TYPE}\nrules_version={RULES_VERSION}\nlogical_key={key}\nextraction={status}\n",
+        "{}\nhtml\ncontent_sha256={hash}\nmedia_type={media_type}\nrules_version={RULES_VERSION}\nlogical_key={key}\nextraction={status}\n",
         super::decide::PAYLOAD_VERSION
     )
 }
@@ -1195,6 +1175,20 @@ fn real_candidate_to_hit(
     }
 }
 
+fn real_extraction_to_prepared(real: crate::real_extract::RealBillExtraction) -> Prepared {
+    let is_conflict = real.status == "conflict";
+    let hits = real
+        .candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, cand)| {
+            let usable = Some(idx) == real.adopt_amount_idx || Some(idx) == real.adopt_period_idx;
+            real_candidate_to_hit(cand, usable, is_conflict)
+        })
+        .collect();
+    prepared(real.status, real.reason.map(str::to_string), hits)
+}
+
 fn extract_for_session(
     source: &str,
     vault_format: i64,
@@ -1207,7 +1201,22 @@ fn extract_for_session(
         );
     }
     let real = crate::real_extract::extract_real_html(source);
-    let hints = real.hints;
+    let hints = real.hints.clone();
+
+    // Never allow legacy Format 4/5 `strict` extraction to override Format 6 honesty
+    // refusals (credit notes, refunds, unpaid orders, conflicts, or webmail iframe shells).
+    let real_has_honesty_refusal = real.status == "conflict"
+        || real.reason == Some("webmail_shell_iframe_only")
+        || real.candidates.iter().any(|c| {
+            matches!(
+                c.kind.as_str(),
+                "credit_note_total" | "unjudged_order_total"
+            )
+        });
+    if real_has_honesty_refusal {
+        return (real_extraction_to_prepared(real), hints);
+    }
+
     let strict = if is_plain_utf8 {
         let mut strict = extract(source);
         if strict.status == "conflict" {
@@ -1248,24 +1257,9 @@ fn extract_for_session(
     };
     if real.adopt_amount_idx.is_some()
         || real.adopt_period_idx.is_some()
-        || real.status == "conflict"
         || !real.candidates.is_empty()
     {
-        let is_conflict = real.status == "conflict";
-        let hits = real
-            .candidates
-            .into_iter()
-            .enumerate()
-            .map(|(idx, cand)| {
-                let usable =
-                    Some(idx) == real.adopt_amount_idx || Some(idx) == real.adopt_period_idx;
-                real_candidate_to_hit(cand, usable, is_conflict)
-            })
-            .collect();
-        return (
-            prepared(real.status, real.reason.map(str::to_string), hits),
-            hints,
-        );
+        return (real_extraction_to_prepared(real), hints);
     }
     match strict {
         Some(strict) => (strict, hints),
@@ -2195,5 +2189,162 @@ mod tests {
         assert!(decode_html_bytes(&[0xFF, 0xFE], true).is_none());
         assert!(decode_html_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", true).is_none());
         assert!(decode_html_bytes(b"PK\x03\x04\x14\x00\x00\x00", true).is_none());
+    }
+
+    #[test]
+    fn format6_decodes_meta_charset_and_guards_real_honesty_refusal() {
+        // 1. `<meta charset="windows-1252">` decodes 0x80 as `€` cleanly
+        let win1252 = b"<html><head><meta charset=\"windows-1252\"></head><body><p>Amount paid: \x8019.99</p></body></html>";
+        let (decoded_w, is_plain_w) = decode_html_bytes(win1252, true).unwrap();
+        assert!(!is_plain_w);
+        assert!(decoded_w.contains("€19.99"), "decoded={decoded_w}");
+        let (prep_w, _) = extract_for_session(&decoded_w, 6, is_plain_w);
+        assert_eq!(prep_w.status, "matched");
+        assert_eq!(prep_w.hits[0].currency.as_deref(), Some("EUR"));
+        assert_eq!(prep_w.hits[0].amount_text.as_deref(), Some("19.99"));
+
+        // 2. `<meta charset="big5">` Traditional Chinese receipt
+        let big5_utf8 =
+            "<html><head><meta charset=\"big5\"></head><body><p>實付金額：NT$300</p></body></html>";
+        let (big5_bytes, _, _) = encoding_rs::BIG5.encode(big5_utf8);
+        let (decoded_b5, is_plain_b5) = decode_html_bytes(&big5_bytes, true).unwrap();
+        assert!(!is_plain_b5);
+        assert!(decoded_b5.contains("實付金額"));
+
+        // 3. Honesty guard: unstyled UTF-8 HTML refund MUST NOT be overridden by legacy strict `extract()`
+        let refund_html =
+            "<html><body><p>Refund Confirmation</p><p>Amount paid USD 20.00</p></body></html>";
+        let (prep_ref, _) = extract_for_session(refund_html, 6, true);
+        assert_ne!(
+            prep_ref.status, "matched",
+            "refund must not adopt via strict fallback"
+        );
+        assert!(
+            prep_ref.hits.iter().all(|h| !h.usable),
+            "refund hits must be non-usable (count={})",
+            prep_ref.hits.len()
+        );
+
+        // 4. QQ Mail iframe-only shell surfaces `webmail_shell_iframe_only`
+        let qq_shell = r#"<html><body><nav>QQ邮箱</nav><iframe src="https://mail.qq.com/cgi-bin/readmail?mailid=1"></iframe></body></html>"#;
+        let (prep_qq, _) = extract_for_session(qq_shell, 6, true);
+        assert_eq!(prep_qq.status, "no_match");
+        assert_eq!(prep_qq.reason.as_deref(), Some("webmail_shell_iframe_only"));
+    }
+
+    #[test]
+    fn format6_submit_html_ingests_eml_and_mhtml_preserving_raw_bytes() {
+        let dir =
+            std::env::temp_dir().join(format!("subvault-html-eml-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vault = dir.join("vault");
+        let pass_file = dir.join("pass.txt");
+        fs::write(&pass_file, "TestVaultPass-2026!#\n").unwrap();
+        let rec_out = dir.join("recovery.txt");
+
+        let init_rep = crate::execute(vec![
+            "init".into(),
+            "--vault".into(),
+            vault.to_string_lossy().into_owned(),
+            "--format".into(),
+            "6".into(),
+            "--protection".into(),
+            "passphrase".into(),
+            "--passphrase-file".into(),
+            pass_file.to_string_lossy().into_owned(),
+            "--recovery-key-out".into(),
+            rec_out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(init_rep.code, EXIT_OK, "{}", init_rep.body);
+
+        // 1. Submit `.eml` via `submit_html` (auto-detected)
+        let eml_bytes = concat!(
+            "From: Kestrel Cloud <billing@kestrelcloud.dev>\r\n",
+            "To: Alice <alice@example.com>\r\n",
+            "Subject: Your receipt from Kestrel Cloud\r\n",
+            "Date: Mon, 05 Oct 2026 10:00:00 +0800\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<html><body><p>Plan: Pro Monthly</p><p>Amount paid: $19.=\r\n99/mo</p></body></html>\r\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let eml_path = dir.join("receipt.eml");
+        fs::write(&eml_path, &eml_bytes).unwrap();
+        let expected_eml_sha = sha256_bytes(&eml_bytes);
+
+        let auth = || AuthInput {
+            passphrase_file: Some(pass_file.clone()),
+            passphrase_stdin: false,
+            recovery_key_file: None,
+            recovery_key_stdin: false,
+            session_cipher: None,
+            direct_passphrase: None,
+            direct_recovery_key: None,
+        };
+
+        let rep_eml = submit_html(HtmlRequest {
+            vault: vault.clone(),
+            command_id: "cmd-eml-1".into(),
+            source: eml_path.clone(),
+            batch_id: None,
+            auth: auth(),
+            hooks: crate::engine::Hooks::default(),
+        });
+        assert_eq!(rep_eml.code, EXIT_OK, "{}", rep_eml.body);
+        assert_eq!(rep_eml.body["media_type"], EML_MEDIA_TYPE);
+        assert_eq!(rep_eml.body["content_sha256"], expected_eml_sha);
+        assert_eq!(rep_eml.body["extraction"], "matched", "{}", rep_eml.body);
+
+        // Re-submitting identical `.eml` reuses preserved object with same media_type
+        let rep_eml_dup = submit_email(HtmlRequest {
+            vault: vault.clone(),
+            command_id: "cmd-eml-2".into(),
+            source: eml_path.clone(),
+            batch_id: None,
+            auth: auth(),
+            hooks: crate::engine::Hooks::default(),
+        });
+        assert_eq!(rep_eml_dup.code, EXIT_OK, "{}", rep_eml_dup.body);
+        assert_eq!(rep_eml_dup.body["outcome"], "AlreadyPreserved");
+        assert_eq!(rep_eml_dup.body["media_type"], EML_MEDIA_TYPE);
+
+        // 2. Submit `.mhtml` via `submit_html`
+        let mhtml_bytes = concat!(
+            "From: <Saved by Blink>\r\n",
+            "Subject: Saved Receipt\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; type=\"text/html\"; boundary=\"mb\"\r\n\r\n",
+            "--mb\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><body><iframe src=\"cid:body\"></iframe></body></html>\r\n",
+            "--mb\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Location: cid:body\r\n\r\n",
+            "<html><body><h2>收据</h2><p>实付金额：¥58.00</p></body></html>\r\n",
+            "--mb--\r\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let mhtml_path = dir.join("receipt.mhtml");
+        fs::write(&mhtml_path, &mhtml_bytes).unwrap();
+        let expected_mht_sha = sha256_bytes(&mhtml_bytes);
+
+        let rep_mht = submit_html(HtmlRequest {
+            vault: vault.clone(),
+            command_id: "cmd-mht-1".into(),
+            source: mhtml_path,
+            batch_id: None,
+            auth: auth(),
+            hooks: crate::engine::Hooks::default(),
+        });
+        assert_eq!(rep_mht.code, EXIT_OK, "{}", rep_mht.body);
+        assert_eq!(rep_mht.body["media_type"], MHTML_MEDIA_TYPE);
+        assert_eq!(rep_mht.body["content_sha256"], expected_mht_sha);
+        assert_eq!(rep_mht.body["extraction"], "matched", "{}", rep_mht.body);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

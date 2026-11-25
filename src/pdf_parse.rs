@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::body;
 
@@ -26,10 +27,12 @@ const MAX_LINE_BYTES: usize = 1024;
 const MAX_RELAXED_LINE_BYTES: usize = 4096;
 const MAX_CANDIDATES: usize = 64;
 const MAX_XOBJECT_DEPTH: usize = 8;
+const MAX_XOBJECT_INVOCATIONS: usize = 512;
 const MAX_GS_DEPTH: usize = 128;
 const MAX_REF_DEPTH: usize = 8;
 const MAX_CMAP_MAPPINGS: usize = 65_536;
 const MAX_OBJSTM_OBJECTS: usize = 65_536;
+const MAX_CID_WIDTH_ENTRIES: usize = 65_536;
 const IDENTITY_MAT: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 #[derive(Clone, Debug)]
@@ -51,11 +54,26 @@ pub struct PdfExtraction {
     pub adopt_period_idx: Option<usize>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PdfExtractionMeta {
+    pub page_count: usize,
+    pub extracted_chars: usize,
+    pub has_image_xobjects: bool,
+    pub unmapped_glyph_runs: usize,
+    pub decrypted_empty_password: bool,
+    pub skipped_bad_xobjects: usize,
+    pub diagnostic_reason: Option<&'static str>,
+}
+
 #[derive(Clone, Debug)]
 struct PdfObject<'a> {
     num: u32,
+    gen_num: u16,
+    file_offset: usize,
+    in_objstm: bool,
     dict: Cow<'a, [u8]>,
-    stream: Option<&'a [u8]>,
+    stream: Option<Cow<'a, [u8]>>,
+    indirect_len_ref: Option<(u32, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,49 +104,89 @@ impl DecodeBudget {
 struct PageSpec {
     content_streams: Vec<u32>,
     resources_chain: Vec<u32>,
+    rotate: i32,
 }
 
 struct ExtractedPage {
     page_num: usize,
     stream_object: u32,
-    lines: Vec<String>,
+    flat_lines: Vec<String>,
+    layout_lines: Vec<String>,
 }
 
 pub fn has_valid_pdf_envelope(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"%PDF-") && find_subslice(bytes, b"%%EOF").is_some()
+    let mut slice = bytes;
+    if let Some(rest) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        slice = rest;
+    }
+    while let Some(&b) = slice.first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            slice = &slice[1..];
+        } else {
+            break;
+        }
+    }
+    slice.starts_with(b"%PDF-") && find_subslice(bytes, b"%%EOF").is_some()
 }
 
 pub fn extract_pages_for_redaction(
     bytes: &[u8],
 ) -> Result<Vec<(usize, Vec<String>)>, &'static str> {
-    let pages = extract_all_pages(bytes, true).map_err(|(reason, _)| reason)?;
+    let (pages, _meta) = extract_all_pages(bytes, true).map_err(|(reason, _)| reason)?;
     Ok(pages
         .into_iter()
-        .map(|page| (page.page_num, page.lines))
+        .map(|page| (page.page_num, page.layout_lines))
         .collect())
 }
 
+/// Extracts layout-aware page lines alongside diagnostic telemetry (scanned image-only
+/// detection, unmapped CID/Identity-H font count, empty-password decryption flag).
+#[allow(dead_code)]
+pub fn extract_pages_with_meta(
+    bytes: &[u8],
+) -> Result<(PdfPageLines, PdfExtractionMeta), &'static str> {
+    let (pages, meta) = extract_all_pages(bytes, true).map_err(|(reason, _)| reason)?;
+    let plain = pages
+        .into_iter()
+        .map(|page| (page.page_num, page.layout_lines))
+        .collect();
+    Ok((plain, meta))
+}
+
 pub fn extract(bytes: &[u8]) -> PdfExtraction {
-    let pages = match extract_all_pages(bytes, false) {
-        Ok(pages) => pages,
+    let (pages, _meta) = match extract_all_pages(bytes, false) {
+        Ok(pair) => pair,
         Err((reason, page_count)) => return unsupported(reason, page_count),
     };
     classify_extracted_pages(&pages)
 }
 
-pub(crate) type PdfPageLines = Vec<(usize, Vec<String>)>;
+pub type PdfPageLines = Vec<(usize, Vec<String>)>;
 
 /// Parses and decompresses a PDF once, returning both the strict Format 5 extraction
-/// and the page lines (with relaxed line-length capping) for Format 6 real extraction.
+/// and the layout-aware page lines (with relaxed line-length capping) for Format 6.
+#[allow(dead_code)]
 pub(crate) fn extract_strict_and_pages(
     bytes: &[u8],
 ) -> (PdfExtraction, Result<PdfPageLines, &'static str>) {
+    let (strict, res) = extract_strict_and_pages_with_meta(bytes);
+    (strict, res.map(|(pages, _)| pages))
+}
+
+/// Parses and decompresses a PDF once for Format 6, returning both strict Format 5
+/// extraction and layout-aware page lines plus diagnostic metadata.
+pub(crate) fn extract_strict_and_pages_with_meta(
+    bytes: &[u8],
+) -> (
+    PdfExtraction,
+    Result<(PdfPageLines, PdfExtractionMeta), &'static str>,
+) {
     match extract_all_pages(bytes, true) {
         Err((reason, page_count)) => (unsupported(reason, page_count), Err(reason)),
-        Ok(pages) => {
+        Ok((pages, meta)) => {
             let strict = if pages
                 .iter()
-                .any(|p| p.lines.iter().any(|l| l.len() > MAX_LINE_BYTES))
+                .any(|p| p.flat_lines.iter().any(|l| l.len() > MAX_LINE_BYTES))
             {
                 unsupported("line_over_budget", pages.len())
             } else {
@@ -136,9 +194,9 @@ pub(crate) fn extract_strict_and_pages(
             };
             let plain_pages = pages
                 .into_iter()
-                .map(|page| (page.page_num, page.lines))
+                .map(|page| (page.page_num, page.layout_lines))
                 .collect();
-            (strict, Ok(plain_pages))
+            (strict, Ok((plain_pages, meta)))
         }
     }
 }
@@ -149,7 +207,7 @@ fn classify_extracted_pages(pages: &[ExtractedPage]) -> PdfExtraction {
 
     for page in pages {
         let mut page_stream_offset = 0usize;
-        for (idx, text) in page.lines.iter().enumerate() {
+        for (idx, text) in page.flat_lines.iter().enumerate() {
             let byte_start = page_stream_offset;
             let byte_end = byte_start + text.len();
             page_stream_offset = byte_end + 1;
@@ -167,31 +225,76 @@ fn classify_extracted_pages(pages: &[ExtractedPage]) -> PdfExtraction {
     classify_lines(&lines, page_count)
 }
 
+fn cap_lines(
+    raw_lines: Vec<String>,
+    truncate_long_lines: bool,
+    page_count: usize,
+) -> Result<Vec<String>, (&'static str, usize)> {
+    let mut out = Vec::new();
+    for raw_line in raw_lines {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !truncate_long_lines && trimmed.len() > MAX_LINE_BYTES {
+            return Err(("line_over_budget", page_count));
+        }
+        if trimmed.len() > MAX_RELAXED_LINE_BYTES {
+            let mut end = MAX_RELAXED_LINE_BYTES;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push(trimmed[..end].trim_end().to_string());
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
 fn extract_all_pages(
     bytes: &[u8],
     truncate_long_lines: bool,
-) -> Result<Vec<ExtractedPage>, (&'static str, usize)> {
+) -> Result<(Vec<ExtractedPage>, PdfExtractionMeta), (&'static str, usize)> {
     if !has_valid_pdf_envelope(bytes) {
         return Err(("invalid_pdf_header", 0));
     }
 
     let (mut objects, objstm_nums) = parse_objects(bytes);
-    if has_encrypt_marker(bytes, &objects) {
-        return Err(("encrypted_pdf", 0));
-    }
+    resolve_indirect_stream_lengths(bytes, &mut objects);
+
+    let trailer_meta = parse_trailer_meta(bytes, &objects);
+    let crypt = if trailer_meta.has_encrypt || has_encrypt_marker(bytes, &objects) {
+        match try_init_empty_password_crypt(&objects, &trailer_meta) {
+            Some(c) => Some(c),
+            None => return Err(("encrypted_pdf", 0)),
+        }
+    } else {
+        None
+    };
+
+    let mut meta = PdfExtractionMeta {
+        decrypted_empty_password: crypt.is_some(),
+        ..PdfExtractionMeta::default()
+    };
 
     let mut budget = DecodeBudget::default();
-    if let Err(reason) = unpack_object_streams(&mut objects, &objstm_nums, &mut budget) {
+    if let Err(reason) =
+        unpack_object_streams(&mut objects, &objstm_nums, crypt.as_ref(), &mut budget)
+    {
         return Err((reason, 0));
     }
+    resolve_indirect_stream_lengths(bytes, &mut objects);
 
-    let pages = collect_pages(&objects);
+    let pages = collect_pages(&objects, trailer_meta.root_ref);
     let page_count = pages.len();
+    meta.page_count = page_count;
     if page_count > MAX_PAGES {
         return Err(("too_many_pages", page_count));
     }
 
     let mut font_cache: BTreeMap<u32, FontInfo> = BTreeMap::new();
+    let mut xobj_cache: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut out = Vec::with_capacity(page_count);
 
     for (page_idx, page) in pages.iter().enumerate() {
@@ -200,10 +303,16 @@ fn extract_all_pages(
             let Some(obj) = objects.get(&stream_num) else {
                 continue;
             };
-            let Some(raw_stream) = obj.stream else {
+            let Some(raw_stream) = obj.stream.as_deref() else {
                 continue;
             };
-            let decoded = match decode_stream(&objects, &obj.dict, raw_stream, &mut budget) {
+            let decoded = match decode_object_stream(
+                &objects,
+                obj,
+                raw_stream,
+                crypt.as_ref(),
+                &mut budget,
+            ) {
                 Ok(buf) => buf,
                 Err(reason) => return Err((reason, page_count)),
             };
@@ -220,6 +329,7 @@ fn extract_all_pages(
                     if let Err(reason) = load_resources_from_slice(
                         &objects,
                         res_val,
+                        crypt.as_ref(),
                         &mut font_cache,
                         &mut budget,
                         &mut page_res,
@@ -230,45 +340,65 @@ fn extract_all_pages(
             }
         }
 
-        let raw_lines = match extract_page_lines(
+        let extracted_page = match extract_page_lines(
             &objects,
             &combined_stream,
             &page_res,
+            page.rotate,
+            crypt.as_ref(),
             &mut font_cache,
+            &mut xobj_cache,
             &mut budget,
         ) {
-            Ok(lines) => lines,
+            Ok(res) => res,
             Err(reason) => return Err((reason, page_count)),
         };
 
-        let mut page_lines = Vec::new();
-        for raw_line in raw_lines {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !truncate_long_lines && trimmed.len() > MAX_LINE_BYTES {
-                return Err(("line_over_budget", page_count));
-            }
-            if trimmed.len() > MAX_RELAXED_LINE_BYTES {
-                let mut end = MAX_RELAXED_LINE_BYTES;
-                while end > 0 && !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                page_lines.push(trimmed[..end].trim_end().to_string());
-            } else {
-                page_lines.push(trimmed.to_string());
-            }
-        }
+        meta.has_image_xobjects |= extracted_page.has_image_xobjects;
+        meta.unmapped_glyph_runs = meta
+            .unmapped_glyph_runs
+            .saturating_add(extracted_page.unmapped_glyph_runs);
+        meta.skipped_bad_xobjects = meta
+            .skipped_bad_xobjects
+            .saturating_add(extracted_page.skipped_bad_xobjects);
+
+        let flat_lines = cap_lines(extracted_page.flat_lines, truncate_long_lines, page_count)?;
+        let layout_lines = if truncate_long_lines {
+            cap_lines(extracted_page.layout_lines, true, page_count)?
+        } else {
+            flat_lines.clone()
+        };
 
         out.push(ExtractedPage {
             page_num: page_idx + 1,
             stream_object: page.content_streams.first().copied().unwrap_or(0),
-            lines: page_lines,
+            flat_lines,
+            layout_lines,
         });
     }
 
-    Ok(out)
+    if truncate_long_lines && out.len() >= 2 {
+        strip_repeated_multipage_headers_footers(&mut out);
+    }
+
+    for page in &out {
+        for line in &page.layout_lines {
+            meta.extracted_chars = meta
+                .extracted_chars
+                .saturating_add(line.chars().filter(|c| !c.is_whitespace()).count());
+        }
+    }
+    if meta.extracted_chars == 0 {
+        if meta.unmapped_glyph_runs > 0 {
+            meta.diagnostic_reason = Some("unmapped_font_encoding");
+        } else if meta.has_image_xobjects {
+            meta.diagnostic_reason = Some("scanned_pdf_no_text");
+        } else {
+            meta.diagnostic_reason = Some("no_extractable_text");
+        }
+    }
+
+    Ok((out, meta))
 }
 
 fn unsupported(reason: &'static str, page_count: usize) -> PdfExtraction {
@@ -280,6 +410,77 @@ fn unsupported(reason: &'static str, page_count: usize) -> PdfExtraction {
         adopt_amount_idx: None,
         adopt_period_idx: None,
     }
+}
+
+#[derive(Default)]
+struct TrailerMeta {
+    root_ref: Option<u32>,
+    encrypt_ref: Option<u32>,
+    encrypt_inline: Option<Vec<u8>>,
+    id0: Vec<u8>,
+    has_encrypt: bool,
+}
+
+fn parse_trailer_meta(bytes: &[u8], objects: &BTreeMap<u32, PdfObject<'_>>) -> TrailerMeta {
+    let mut candidates: Vec<(usize, &[u8])> = Vec::new();
+
+    // Collect every `trailer << ... >>` dictionary with its byte offset
+    let mut scan = 0usize;
+    while let Some(pos) = find_subslice(&bytes[scan..], b"trailer") {
+        let abs = scan + pos;
+        let before_ok = abs == 0 || is_pdf_delimiter(bytes[abs - 1]);
+        let after = abs + b"trailer".len();
+        if before_ok && after_keyword_ok(bytes, after) {
+            let dict_pos = skip_pdf_ws_and_comments(bytes, after);
+            if dict_pos < bytes.len() && bytes[dict_pos..].starts_with(b"<<") {
+                if let Some((start, end)) = find_dict_bounds(bytes, dict_pos) {
+                    candidates.push((abs, &bytes[start..end]));
+                }
+            }
+        }
+        scan = after;
+    }
+
+    // Also collect every `/Type /XRef` stream dictionary with its byte offset
+    for obj in objects.values() {
+        if is_dict_type(&obj.dict, b"/XRef") {
+            candidates.push((obj.file_offset, &obj.dict));
+        }
+    }
+
+    // Sort newest (highest byte offset) first so incremental updates win
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut meta = TrailerMeta::default();
+    for (_off, dict) in candidates {
+        if meta.root_ref.is_none() {
+            meta.root_ref = first_indirect_ref_after(dict, b"/Root");
+        }
+        if !meta.has_encrypt {
+            if let Some(enc_val) = dict_lookup(dict, b"/Encrypt") {
+                let trimmed = trim_pdf_ws(enc_val);
+                if trimmed != b"null" && !trimmed.is_empty() {
+                    meta.has_encrypt = true;
+                    if let Some((num, _)) = parse_indirect_ref(trimmed) {
+                        meta.encrypt_ref = Some(num);
+                    } else if trimmed.starts_with(b"<<") {
+                        meta.encrypt_inline = Some(trimmed.to_vec());
+                    }
+                }
+            }
+        }
+        if meta.id0.is_empty() {
+            if let Some(id_val) = dict_lookup(dict, b"/ID") {
+                let resolved = resolve_ref_slice(objects, id_val);
+                if let Some(first) = parse_array_elements(resolved).first() {
+                    if let Some(raw) = parse_pdf_string_value(trim_pdf_ws(first)) {
+                        meta.id0 = raw;
+                    }
+                }
+            }
+        }
+    }
+    meta
 }
 
 fn has_encrypt_marker(bytes: &[u8], objects: &BTreeMap<u32, PdfObject<'_>>) -> bool {
@@ -300,6 +501,706 @@ fn has_encrypt_marker(bytes: &[u8], objects: &BTreeMap<u32, PdfObject<'_>>) -> b
     objects
         .values()
         .any(|obj| dict_lookup(&obj.dict, b"/Encrypt").is_some())
+}
+
+// --- Pure-Rust ISO 32000 Empty-Password Standard PDF Decryption ---
+
+const PDF_PADDING: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamCipherKind {
+    None,
+    Rc4,
+    Aes128Cbc,
+    Aes256Cbc,
+}
+
+#[derive(Clone, Debug)]
+struct PdfCrypt {
+    file_key: Vec<u8>,
+    stream_cipher: StreamCipherKind,
+    encrypt_metadata: bool,
+    per_object_key: bool,
+}
+
+impl PdfCrypt {
+    fn decrypt_stream(
+        &self,
+        obj_num: u32,
+        gen_num: u16,
+        obj_dict: &[u8],
+        raw: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        if self.stream_cipher == StreamCipherKind::None || raw.is_empty() {
+            return Ok(raw.to_vec());
+        }
+        if !self.encrypt_metadata && is_dict_type(obj_dict, b"/Metadata") {
+            return Ok(raw.to_vec());
+        }
+        if is_dict_type(obj_dict, b"/XRef") {
+            return Ok(raw.to_vec());
+        }
+        if has_identity_crypt_filter(obj_dict) {
+            return Ok(raw.to_vec());
+        }
+        match self.stream_cipher {
+            StreamCipherKind::None => Ok(raw.to_vec()),
+            StreamCipherKind::Rc4 => {
+                let key = self.derive_obj_key(obj_num, gen_num, false);
+                Ok(rc4_apply(&key, raw))
+            }
+            StreamCipherKind::Aes128Cbc => {
+                let key = self.derive_obj_key(obj_num, gen_num, true);
+                if key.len() != 16 {
+                    return Err("encrypted_pdf");
+                }
+                let mut k16 = [0u8; 16];
+                k16.copy_from_slice(&key);
+                aes_128_cbc_decrypt_pkcs7(&k16, raw).ok_or("encrypted_pdf")
+            }
+            StreamCipherKind::Aes256Cbc => {
+                if self.file_key.len() != 32 {
+                    return Err("encrypted_pdf");
+                }
+                let mut k32 = [0u8; 32];
+                k32.copy_from_slice(&self.file_key);
+                aes_256_cbc_decrypt_pkcs7(&k32, raw).ok_or("encrypted_pdf")
+            }
+        }
+    }
+
+    fn derive_obj_key(&self, obj_num: u32, gen_num: u16, is_aes: bool) -> Vec<u8> {
+        if !self.per_object_key {
+            return self.file_key.clone();
+        }
+        let mut buf = Vec::with_capacity(self.file_key.len() + 9);
+        buf.extend_from_slice(&self.file_key);
+        let obj_le = obj_num.to_le_bytes();
+        let gen_le = gen_num.to_le_bytes();
+        buf.extend_from_slice(&obj_le[..3]);
+        buf.extend_from_slice(&gen_le[..2]);
+        if is_aes {
+            buf.extend_from_slice(b"sAlT");
+        }
+        let digest = md5_digest(&buf);
+        let out_len = (self.file_key.len() + 5).min(16);
+        digest[..out_len].to_vec()
+    }
+}
+
+fn has_identity_crypt_filter(dict: &[u8]) -> bool {
+    let Some(filter_val) = dict_lookup(dict, b"/Filter") else {
+        return false;
+    };
+    let is_crypt = parse_name_token(filter_val) == Some(b"/Crypt")
+        || parse_array_elements(filter_val)
+            .first()
+            .and_then(|e| parse_name_token(e))
+            == Some(b"/Crypt");
+    if !is_crypt {
+        return false;
+    }
+    let Some(parms) = dict_lookup(dict, b"/DecodeParms") else {
+        return true;
+    };
+    let p_dict = if trim_pdf_ws(parms).starts_with(b"[") {
+        parse_array_elements(parms).first().copied().unwrap_or(b"")
+    } else {
+        parms
+    };
+    match dict_lookup(p_dict, b"/Name").and_then(parse_name_token) {
+        None | Some(b"/Identity") => true,
+        Some(_) => false,
+    }
+}
+
+fn parse_pdf_string_value(slice: &[u8]) -> Option<Vec<u8>> {
+    let trimmed = trim_pdf_ws(slice);
+    if trimmed.starts_with(b"(") {
+        let (raw, _) = parse_pdf_literal_string(trimmed, 0);
+        Some(raw)
+    } else if trimmed.starts_with(b"<") && !trimmed.starts_with(b"<<") {
+        let (raw, _) = parse_pdf_hex_string(trimmed, 0);
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn parse_pdf_bool(slice: &[u8]) -> Option<bool> {
+    match trim_pdf_ws(slice) {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
+    }
+}
+
+fn try_init_empty_password_crypt(
+    objects: &BTreeMap<u32, PdfObject<'_>>,
+    trailer: &TrailerMeta,
+) -> Option<PdfCrypt> {
+    let enc_dict: &[u8] = if let Some(ref inline) = trailer.encrypt_inline {
+        inline.as_slice()
+    } else {
+        let num = trailer.encrypt_ref?;
+        &objects.get(&num)?.dict
+    };
+
+    if !dict_has_name(enc_dict, b"/Filter", b"/Standard") {
+        return None;
+    }
+
+    let v = dict_lookup(enc_dict, b"/V")
+        .and_then(|s| parse_i64(resolve_ref_slice(objects, s)))
+        .unwrap_or(0);
+    let r = dict_lookup(enc_dict, b"/R")
+        .and_then(|s| parse_i64(resolve_ref_slice(objects, s)))
+        .unwrap_or(0);
+    let encrypt_metadata = dict_lookup(enc_dict, b"/EncryptMetadata")
+        .and_then(|s| parse_pdf_bool(resolve_ref_slice(objects, s)))
+        .unwrap_or(true);
+    let u_bytes = dict_lookup(enc_dict, b"/U")
+        .and_then(|s| parse_pdf_string_value(resolve_ref_slice(objects, s)))?;
+
+    // Determine stream cipher & key length
+    let mut key_len_bytes: usize = match v {
+        1 => 5,
+        2 | 3 => {
+            let bits = dict_lookup(enc_dict, b"/Length")
+                .and_then(|s| resolve_usize(objects, s))
+                .unwrap_or(40);
+            (bits / 8).clamp(5, 16)
+        }
+        4 => {
+            let bits = dict_lookup(enc_dict, b"/Length")
+                .and_then(|s| resolve_usize(objects, s))
+                .unwrap_or(128);
+            (bits / 8).clamp(5, 16)
+        }
+        5 => 32,
+        _ => return None,
+    };
+
+    let stream_cipher = match v {
+        1 | 2 => StreamCipherKind::Rc4,
+        4 | 5 => {
+            let stmf = dict_lookup(enc_dict, b"/StmF")
+                .and_then(|s| parse_name_token(resolve_ref_slice(objects, s)))
+                .unwrap_or(b"/Identity");
+            if stmf == b"/Identity" {
+                StreamCipherKind::None
+            } else {
+                let cf_dict = dict_lookup(enc_dict, b"/CF")
+                    .map(|s| resolve_ref_slice(objects, s))
+                    .unwrap_or(b"");
+                let entry_dict = dict_lookup(cf_dict, stmf)
+                    .map(|s| resolve_ref_slice(objects, s))
+                    .unwrap_or(b"");
+                if let Some(cf_len) =
+                    dict_lookup(entry_dict, b"/Length").and_then(|s| resolve_usize(objects, s))
+                {
+                    let bytes_len = if cf_len >= 40 { cf_len / 8 } else { cf_len };
+                    if (5..=32).contains(&bytes_len) {
+                        key_len_bytes = bytes_len;
+                    }
+                }
+                match dict_lookup(entry_dict, b"/CFM")
+                    .and_then(|s| parse_name_token(resolve_ref_slice(objects, s)))
+                {
+                    Some(b"/None") => StreamCipherKind::None,
+                    Some(b"/V2") => StreamCipherKind::Rc4,
+                    Some(b"/AESV2") => StreamCipherKind::Aes128Cbc,
+                    Some(b"/AESV3") => StreamCipherKind::Aes256Cbc,
+                    _ if v == 5 => StreamCipherKind::Aes256Cbc,
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    };
+
+    if v == 5 && (r == 5 || r == 6) {
+        if u_bytes.len() < 48 {
+            return None;
+        }
+        let ue_bytes = dict_lookup(enc_dict, b"/UE")
+            .and_then(|s| parse_pdf_string_value(resolve_ref_slice(objects, s)))?;
+        if ue_bytes.len() < 32 {
+            return None;
+        }
+        let u_hash = &u_bytes[0..32];
+        let u_val_salt = &u_bytes[32..40];
+        let u_key_salt = &u_bytes[40..48];
+
+        let (check, inter_key) = if r == 5 {
+            let mut h1 = Sha256::new();
+            h1.update(u_val_salt);
+            let mut h2 = Sha256::new();
+            h2.update(u_key_salt);
+            let mut c = [0u8; 32];
+            c.copy_from_slice(&h1.finalize());
+            let mut ik = [0u8; 32];
+            ik.copy_from_slice(&h2.finalize());
+            (c, ik)
+        } else {
+            (
+                pdf_alg_2b(b"", u_val_salt, b""),
+                pdf_alg_2b(b"", u_key_salt, b""),
+            )
+        };
+        if check.as_slice() != u_hash {
+            return None;
+        }
+        let file_key = aes_256_cbc_decrypt_nopad(&inter_key, &[0u8; 16], &ue_bytes[0..32])?;
+        return Some(PdfCrypt {
+            file_key,
+            stream_cipher,
+            encrypt_metadata,
+            per_object_key: false,
+        });
+    }
+
+    if !matches!(r, 2..=4) {
+        return None;
+    }
+    let o_bytes = dict_lookup(enc_dict, b"/O")
+        .and_then(|s| parse_pdf_string_value(resolve_ref_slice(objects, s)))?;
+    let p_val =
+        dict_lookup(enc_dict, b"/P").and_then(|s| parse_i64(resolve_ref_slice(objects, s)))?;
+    if o_bytes.len() < 32 || u_bytes.len() < 32 {
+        return None;
+    }
+    let p_i32 = p_val as i32;
+
+    // ISO 32000-1 Algorithm 2 with empty user password (padded to PDF_PADDING)
+    let mut seed = Vec::with_capacity(72 + trailer.id0.len());
+    seed.extend_from_slice(&PDF_PADDING);
+    seed.extend_from_slice(&o_bytes[..32]);
+    seed.extend_from_slice(&p_i32.to_le_bytes());
+    seed.extend_from_slice(&trailer.id0);
+    if r >= 4 && !encrypt_metadata {
+        seed.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+    let mut digest = md5_digest(&seed);
+    let key_len = key_len_bytes.clamp(5, 16);
+    if r >= 3 {
+        for _ in 0..50 {
+            digest = md5_digest(&digest[..key_len]);
+        }
+    }
+    let file_key = digest[..key_len].to_vec();
+
+    // ISO 32000-1 Algorithm 6: verify empty user password against /U
+    let verified = if r == 2 {
+        let computed = rc4_apply(&file_key, &PDF_PADDING);
+        computed.as_slice() == &u_bytes[..32]
+    } else {
+        let mut h_in = Vec::with_capacity(32 + trailer.id0.len());
+        h_in.extend_from_slice(&PDF_PADDING);
+        h_in.extend_from_slice(&trailer.id0);
+        let h = md5_digest(&h_in);
+        let mut val = rc4_apply(&file_key, &h);
+        for round in 1u8..=19 {
+            let rk: Vec<u8> = file_key.iter().map(|&b| b ^ round).collect();
+            val = rc4_apply(&rk, &val);
+        }
+        val.as_slice() == &u_bytes[..16]
+    };
+    if !verified {
+        return None;
+    }
+
+    Some(PdfCrypt {
+        file_key,
+        stream_cipher,
+        encrypt_metadata,
+        per_object_key: true,
+    })
+}
+
+fn pdf_alg_2b(password: &[u8], salt: &[u8], u_opt: &[u8]) -> [u8; 32] {
+    let mut init = Sha256::new();
+    init.update(password);
+    init.update(salt);
+    init.update(u_opt);
+    let mut k: Vec<u8> = init.finalize().to_vec();
+
+    let mut round = 0usize;
+    loop {
+        let unit_len = password.len() + k.len() + u_opt.len();
+        let mut k1 = Vec::with_capacity(unit_len * 64);
+        for _ in 0..64 {
+            k1.extend_from_slice(password);
+            k1.extend_from_slice(&k);
+            k1.extend_from_slice(u_opt);
+        }
+        let mut aes_key = [0u8; 16];
+        let mut aes_iv = [0u8; 16];
+        aes_key.copy_from_slice(&k[..16]);
+        aes_iv.copy_from_slice(&k[16..32]);
+        let e = aes_128_cbc_encrypt_nopad(&aes_key, &aes_iv, &k1);
+        let mut first16 = [0u8; 16];
+        first16.copy_from_slice(&e[..16]);
+        let rem = u128::from_be_bytes(first16) % 3;
+        k = match rem {
+            0 => Sha256::digest(&e).to_vec(),
+            1 => Sha384::digest(&e).to_vec(),
+            _ => Sha512::digest(&e).to_vec(),
+        };
+        round += 1;
+        let last_byte = usize::from(*e.last().unwrap_or(&0));
+        if (round >= 64 && last_byte <= round - 32) || round >= 256 {
+            break;
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&k[..32]);
+    out
+}
+
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (idx, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[idx] = u32::from_le_bytes(*word);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+fn rc4_apply(key: &[u8], data: &[u8]) -> Vec<u8> {
+    if key.is_empty() {
+        return data.to_vec();
+    }
+    let mut s = [0u8; 256];
+    for (i, slot) in s.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    let mut j = 0u8;
+    for i in 0..256 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+        s.swap(i, usize::from(j));
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0u8;
+    j = 0;
+    for &b in data {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[usize::from(i)]);
+        s.swap(usize::from(i), usize::from(j));
+        let k = s[usize::from(s[usize::from(i)].wrapping_add(s[usize::from(j)]))];
+        out.push(b ^ k);
+    }
+    out
+}
+
+const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+
+const AES_INV_SBOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+];
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+fn aes_key_expand(key: &[u8]) -> Vec<[u8; 16]> {
+    const RCON: [u8; 11] = [
+        0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
+    ];
+    let nk = key.len() / 4;
+    let nr = nk + 6;
+    let total_words = 4 * (nr + 1);
+    let mut w = vec![[0u8; 4]; total_words];
+    for (slot, chunk) in w.iter_mut().take(nk).zip(key.as_chunks::<4>().0) {
+        *slot = *chunk;
+    }
+    for i in nk..total_words {
+        let mut temp = w[i - 1];
+        if i % nk == 0 {
+            temp = [
+                AES_SBOX[usize::from(temp[1])] ^ RCON[i / nk],
+                AES_SBOX[usize::from(temp[2])],
+                AES_SBOX[usize::from(temp[3])],
+                AES_SBOX[usize::from(temp[0])],
+            ];
+        } else if nk > 6 && i % nk == 4 {
+            for b in &mut temp {
+                *b = AES_SBOX[usize::from(*b)];
+            }
+        }
+        let prev = w[i - nk];
+        for ((dst, &p), &t) in w[i].iter_mut().zip(prev.iter()).zip(temp.iter()) {
+            *dst = p ^ t;
+        }
+    }
+    let mut rk = Vec::with_capacity(nr + 1);
+    for r in 0..=nr {
+        let mut block = [0u8; 16];
+        for (dst, src) in block
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&w[4 * r..4 * r + 4])
+        {
+            *dst = *src;
+        }
+        rk.push(block);
+    }
+    rk
+}
+
+fn aes_add_round_key(state: &mut [u8; 16], rk: &[u8; 16]) {
+    for (s, &k) in state.iter_mut().zip(rk.iter()) {
+        *s ^= k;
+    }
+}
+
+fn aes_encrypt_block(rk: &[[u8; 16]], block: &[u8; 16]) -> [u8; 16] {
+    let nr = rk.len() - 1;
+    let mut s = *block;
+    aes_add_round_key(&mut s, &rk[0]);
+    for (round, round_key) in rk.iter().enumerate().take(nr + 1).skip(1) {
+        for b in &mut s {
+            *b = AES_SBOX[usize::from(*b)];
+        }
+        // ShiftRows (column-major state)
+        let t = s;
+        s[1] = t[5];
+        s[5] = t[9];
+        s[9] = t[13];
+        s[13] = t[1];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[15];
+        s[7] = t[3];
+        s[11] = t[7];
+        s[15] = t[11];
+        if round < nr {
+            for c in 0..4 {
+                let i = 4 * c;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                s[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+                s[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
+                s[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
+                s[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+            }
+        }
+        aes_add_round_key(&mut s, round_key);
+    }
+    s
+}
+
+fn aes_decrypt_block(rk: &[[u8; 16]], block: &[u8; 16]) -> [u8; 16] {
+    let nr = rk.len() - 1;
+    let mut s = *block;
+    aes_add_round_key(&mut s, &rk[nr]);
+    for (round, round_key) in rk.iter().enumerate().take(nr).rev() {
+        // InvShiftRows
+        let t = s;
+        s[1] = t[13];
+        s[5] = t[1];
+        s[9] = t[5];
+        s[13] = t[9];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[7];
+        s[7] = t[11];
+        s[11] = t[15];
+        s[15] = t[3];
+        for b in &mut s {
+            *b = AES_INV_SBOX[usize::from(*b)];
+        }
+        aes_add_round_key(&mut s, round_key);
+        if round > 0 {
+            for c in 0..4 {
+                let i = 4 * c;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+                s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+                s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+                s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            }
+        }
+    }
+    s
+}
+
+fn aes_128_cbc_encrypt_nopad(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let rk = aes_key_expand(key);
+    let mut prev = *iv;
+    let mut out = Vec::with_capacity(plaintext.len());
+    for chunk in plaintext.as_chunks::<16>().0 {
+        let mut blk = [0u8; 16];
+        for ((dst, &c), &p) in blk.iter_mut().zip(chunk.iter()).zip(prev.iter()) {
+            *dst = c ^ p;
+        }
+        let ct = aes_encrypt_block(&rk, &blk);
+        out.extend_from_slice(&ct);
+        prev = ct;
+    }
+    out
+}
+
+fn aes_cbc_decrypt_nopad(key: &[u8], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    if !ciphertext.len().is_multiple_of(16) {
+        return None;
+    }
+    let rk = aes_key_expand(key);
+    let mut prev = *iv;
+    let mut out = Vec::with_capacity(ciphertext.len());
+    for chunk in ciphertext.as_chunks::<16>().0 {
+        let mut pt = aes_decrypt_block(&rk, chunk);
+        for (dst, &p) in pt.iter_mut().zip(prev.iter()) {
+            *dst ^= p;
+        }
+        out.extend_from_slice(&pt);
+        prev = *chunk;
+    }
+    Some(out)
+}
+
+fn aes_256_cbc_decrypt_nopad(key: &[u8; 32], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    aes_cbc_decrypt_nopad(key, iv, ciphertext)
+}
+
+fn strip_pkcs7_padding(mut data: Vec<u8>) -> Option<Vec<u8>> {
+    let pad = usize::from(*data.last()?);
+    if !(1..=16).contains(&pad) || pad > data.len() {
+        return None;
+    }
+    let split = data.len() - pad;
+    if data[split..].iter().any(|&b| usize::from(b) != pad) {
+        return None;
+    }
+    data.truncate(split);
+    Some(data)
+}
+
+fn aes_128_cbc_decrypt_pkcs7(key: &[u8; 16], iv_and_ct: &[u8]) -> Option<Vec<u8>> {
+    if iv_and_ct.len() < 32 || !iv_and_ct.len().is_multiple_of(16) {
+        return None;
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&iv_and_ct[..16]);
+    let pt = aes_cbc_decrypt_nopad(key, &iv, &iv_and_ct[16..])?;
+    strip_pkcs7_padding(pt)
+}
+
+fn aes_256_cbc_decrypt_pkcs7(key: &[u8; 32], iv_and_ct: &[u8]) -> Option<Vec<u8>> {
+    if iv_and_ct.len() < 32 || !iv_and_ct.len().is_multiple_of(16) {
+        return None;
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&iv_and_ct[..16]);
+    let pt = aes_cbc_decrypt_nopad(key, &iv, &iv_and_ct[16..])?;
+    strip_pkcs7_padding(pt)
 }
 
 fn has_name_token(haystack: &[u8], token: &[u8]) -> bool {
@@ -604,31 +1505,40 @@ fn parse_objects(bytes: &[u8]) -> (BTreeMap<u32, PdfObject<'_>>, Vec<u32>) {
 
     while i < n {
         if bytes[i].is_ascii_digit() && (i == 0 || is_pdf_delimiter(bytes[i - 1])) {
-            if let Some((num, body_start)) = parse_obj_header(bytes, i) {
+            if let Some((num, gen_num, body_start)) = parse_obj_header(bytes, i) {
+                let obj_offset = i;
                 let p = skip_pdf_ws_and_comments(bytes, body_start);
                 if p < n && bytes[p..].starts_with(b"<<") {
                     if let Some((d_start, d_end)) = find_dict_bounds(bytes, p) {
                         let dict_slice = &bytes[d_start..d_end];
                         let after_dict = skip_pdf_ws_and_comments(bytes, d_end);
                         if bytes[after_dict..].starts_with(b"stream") {
-                            let s_after = after_dict + 6;
+                            let mut s_after = after_dict + 6;
+                            while s_after < n && matches!(bytes[s_after], b' ' | b'\t') {
+                                s_after += 1;
+                            }
                             let stream_start = if bytes[s_after..].starts_with(b"\r\n") {
                                 Some(s_after + 2)
-                            } else if s_after < n && bytes[s_after] == b'\n' {
+                            } else if s_after < n && matches!(bytes[s_after], b'\n' | b'\r') {
                                 Some(s_after + 1)
                             } else {
                                 None
                             };
                             if let Some(s_start) = stream_start {
-                                if let Some((stream_slice, next_i)) =
+                                if let Some((stream_slice, indirect_len, next_i)) =
                                     extract_stream_slice(bytes, dict_slice, s_start)
                                 {
                                     map.insert(
                                         num,
                                         PdfObject {
                                             num,
+                                            gen_num,
+                                            file_offset: obj_offset,
+                                            in_objstm: false,
                                             dict: Cow::Borrowed(dict_slice),
-                                            stream: Some(stream_slice),
+                                            stream: Some(Cow::Borrowed(stream_slice)),
+                                            indirect_len_ref: indirect_len
+                                                .map(|ref_num| (ref_num, s_start)),
                                         },
                                     );
                                     if is_dict_type(dict_slice, b"/ObjStm") {
@@ -645,8 +1555,12 @@ fn parse_objects(bytes: &[u8]) -> (BTreeMap<u32, PdfObject<'_>>, Vec<u32>) {
                                 num,
                                 PdfObject {
                                     num,
+                                    gen_num,
+                                    file_offset: obj_offset,
+                                    in_objstm: false,
                                     dict: Cow::Borrowed(dict_slice),
                                     stream: None,
+                                    indirect_len_ref: None,
                                 },
                             );
                             i = d_end + end_rel + 6;
@@ -661,8 +1575,12 @@ fn parse_objects(bytes: &[u8]) -> (BTreeMap<u32, PdfObject<'_>>, Vec<u32>) {
                         num,
                         PdfObject {
                             num,
+                            gen_num,
+                            file_offset: obj_offset,
+                            in_objstm: false,
                             dict: Cow::Borrowed(body),
                             stream: None,
+                            indirect_len_ref: None,
                         },
                     );
                     i = body_start + end_rel + 6;
@@ -676,26 +1594,67 @@ fn parse_objects(bytes: &[u8]) -> (BTreeMap<u32, PdfObject<'_>>, Vec<u32>) {
     (map, objstm_nums)
 }
 
+fn resolve_indirect_stream_lengths<'a>(
+    bytes: &'a [u8],
+    objects: &mut BTreeMap<u32, PdfObject<'a>>,
+) {
+    let mut updates: Vec<(u32, usize, usize)> = Vec::new();
+    for obj in objects.values() {
+        if let Some((len_ref, s_start)) = obj.indirect_len_ref {
+            if let Some(len_obj) = objects.get(&len_ref) {
+                if let Some(len) = parse_nonneg_usize(&len_obj.dict) {
+                    if let Some(s_end) = s_start.checked_add(len) {
+                        if s_end <= bytes.len() {
+                            let mut es = s_end;
+                            while es < bytes.len()
+                                && matches!(bytes[es], b' ' | b'\t' | b'\r' | b'\n')
+                            {
+                                es += 1;
+                            }
+                            if bytes[es..].starts_with(b"endstream")
+                                && after_keyword_ok(bytes, es + 9)
+                            {
+                                updates.push((obj.num, s_start, s_end));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (num, s_start, s_end) in updates {
+        if let Some(obj) = objects.get_mut(&num) {
+            obj.stream = Some(Cow::Borrowed(&bytes[s_start..s_end]));
+        }
+    }
+}
+
 fn extract_stream_slice<'a>(
     bytes: &'a [u8],
     dict_slice: &[u8],
     s_start: usize,
-) -> Option<(&'a [u8], usize)> {
+) -> Option<(&'a [u8], Option<u32>, usize)> {
     let n = bytes.len();
-    if let Some(len) = dict_lookup(dict_slice, b"/Length").and_then(parse_nonneg_usize) {
-        if let Some(s_end) = s_start.checked_add(len) {
-            if s_end <= n {
-                let mut es = s_end;
-                while es < n && matches!(bytes[es], b' ' | b'\t' | b'\r' | b'\n') {
-                    es += 1;
-                }
-                if bytes[es..].starts_with(b"endstream") && after_keyword_ok(bytes, es + 9) {
-                    let after_es = es + 9;
-                    let next_i =
-                        find_endobj(&bytes[after_es..]).map_or(after_es, |rel| after_es + rel + 6);
-                    return Some((&bytes[s_start..s_end], next_i));
+    let mut indirect_len_ref = None;
+    if let Some(len_val) = dict_lookup(dict_slice, b"/Length") {
+        let trimmed = trim_pdf_ws(len_val);
+        if let Some(len) = parse_nonneg_usize(trimmed) {
+            if let Some(s_end) = s_start.checked_add(len) {
+                if s_end <= n {
+                    let mut es = s_end;
+                    while es < n && matches!(bytes[es], b' ' | b'\t' | b'\r' | b'\n') {
+                        es += 1;
+                    }
+                    if bytes[es..].starts_with(b"endstream") && after_keyword_ok(bytes, es + 9) {
+                        let after_es = es + 9;
+                        let next_i = find_endobj(&bytes[after_es..])
+                            .map_or(after_es, |rel| after_es + rel + 6);
+                        return Some((&bytes[s_start..s_end], None, next_i));
+                    }
                 }
             }
+        } else if let Some((ref_num, _)) = parse_indirect_ref(trimmed) {
+            indirect_len_ref = Some(ref_num);
         }
     }
 
@@ -706,7 +1665,7 @@ fn extract_stream_slice<'a>(
     } else if raw.ends_with(b"\n") || raw.ends_with(b"\r") {
         raw = &raw[..raw.len() - 1];
     }
-    Some((raw, s_start + after_endobj))
+    Some((raw, indirect_len_ref, s_start + after_endobj))
 }
 
 fn find_endstream_and_endobj(slice: &[u8]) -> Option<(usize, usize)> {
@@ -736,7 +1695,7 @@ fn find_endstream_and_endobj(slice: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_obj_header(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+fn parse_obj_header(bytes: &[u8], start: usize) -> Option<(u32, u16, usize)> {
     let mut p = start;
     while p < bytes.len() && bytes[p].is_ascii_digit() {
         p += 1;
@@ -759,6 +1718,10 @@ fn parse_obj_header(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
     if p == gen_start {
         return None;
     }
+    let gen_num: u16 = std::str::from_utf8(&bytes[gen_start..p])
+        .ok()?
+        .parse()
+        .ok()?;
     let sp2 = p;
     while p < bytes.len() && is_pdf_ws(bytes[p]) {
         p += 1;
@@ -770,7 +1733,7 @@ fn parse_obj_header(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
     if after < bytes.len() && !is_pdf_delimiter(bytes[after]) {
         return None;
     }
-    Some((num, after))
+    Some((num, gen_num, after))
 }
 
 fn find_endobj(slice: &[u8]) -> Option<usize> {
@@ -820,18 +1783,31 @@ fn find_endobj_safe(slice: &[u8]) -> Option<usize> {
 fn unpack_object_streams(
     objects: &mut BTreeMap<u32, PdfObject<'_>>,
     objstm_nums: &[u32],
+    crypt: Option<&PdfCrypt>,
     budget: &mut DecodeBudget,
 ) -> Result<(), &'static str> {
     if objstm_nums.is_empty() {
         return Ok(());
     }
 
-    let mut extracted: Vec<(u32, Vec<u8>)> = Vec::new();
-    for &stm_num in objstm_nums.iter().rev() {
+    // Deduplicate and process newest (highest file_offset) ObjStms first
+    let mut unique_stms: Vec<(usize, u32)> = objstm_nums
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|num| objects.get(&num).map(|o| (o.file_offset, num)))
+        .collect();
+    unique_stms.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut extracted: Vec<(u32, usize, Vec<u8>)> = Vec::new();
+    let mut copied_budget = 0usize;
+
+    for (stm_offset, stm_num) in unique_stms {
         let Some(obj) = objects.get(&stm_num) else {
             continue;
         };
-        let Some(raw) = obj.stream else {
+        let Some(raw) = obj.stream.as_deref() else {
             continue;
         };
         let Some(n_objs) = dict_lookup(&obj.dict, b"/N").and_then(|v| resolve_usize(objects, v))
@@ -846,7 +1822,7 @@ fn unpack_object_streams(
             continue;
         }
 
-        let decoded = decode_stream(objects, &obj.dict, raw, budget)?;
+        let decoded = decode_object_stream(objects, obj, raw, crypt, budget)?;
         if first > decoded.len() {
             continue;
         }
@@ -855,37 +1831,60 @@ fn unpack_object_streams(
             continue;
         }
 
-        let mut sorted_offsets: Vec<usize> = pairs
-            .iter()
-            .filter_map(|&(_, rel)| first.checked_add(rel).filter(|&abs| abs <= decoded.len()))
-            .collect();
-        sorted_offsets.sort_unstable();
-        sorted_offsets.dedup();
-
+        // Security fix (P0-4): enforce unique, strictly-ordered offsets so a crafted
+        // ObjStm with duplicate offsets cannot amplify 1 MiB into tens of GiB.
+        let mut valid_entries: Vec<(usize, u32)> = Vec::with_capacity(pairs.len());
+        let mut seen_offsets: BTreeSet<usize> = BTreeSet::new();
         for (obj_num, rel_off) in pairs {
-            let Some(start) = first.checked_add(rel_off) else {
+            let Some(abs_off) = first.checked_add(rel_off) else {
                 continue;
             };
-            if start >= decoded.len() {
+            if abs_off >= decoded.len() {
                 continue;
             }
-            let end = match sorted_offsets.binary_search(&start) {
-                Ok(idx) if idx + 1 < sorted_offsets.len() => sorted_offsets[idx + 1],
-                _ => decoded.len(),
+            if !seen_offsets.insert(abs_off) {
+                return Err("malformed_objstm");
+            }
+            valid_entries.push((abs_off, obj_num));
+        }
+        valid_entries.sort_unstable_by_key(|&(off, _)| off);
+
+        for (idx, &(start, obj_num)) in valid_entries.iter().enumerate() {
+            let end = if idx + 1 < valid_entries.len() {
+                valid_entries[idx + 1].0
+            } else {
+                decoded.len()
             };
             let slice = trim_pdf_ws(&decoded[start..end]);
             if !slice.is_empty() {
-                extracted.push((obj_num, slice.to_vec()));
+                copied_budget = copied_budget.saturating_add(slice.len());
+                if copied_budget > MAX_TOTAL_DECOMPRESSED {
+                    return Err("decompressed_budget_exceeded");
+                }
+                extracted.push((obj_num, stm_offset, slice.to_vec()));
             }
         }
     }
 
-    for (num, data) in extracted {
-        objects.entry(num).or_insert_with(|| PdfObject {
-            num,
-            dict: Cow::Owned(data),
-            stream: None,
-        });
+    for (num, stm_offset, data) in extracted {
+        let should_insert = match objects.get(&num) {
+            None => true,
+            Some(existing) => stm_offset > existing.file_offset,
+        };
+        if should_insert {
+            objects.insert(
+                num,
+                PdfObject {
+                    num,
+                    gen_num: 0,
+                    file_offset: stm_offset,
+                    in_objstm: true,
+                    dict: Cow::Owned(data),
+                    stream: None,
+                    indirect_len_ref: None,
+                },
+            );
+        }
     }
     Ok(())
 }
@@ -1048,14 +2047,47 @@ fn parse_array_elements(slice: &[u8]) -> Vec<&[u8]> {
     items
 }
 
-fn collect_pages(objects: &BTreeMap<u32, PdfObject<'_>>) -> Vec<PageSpec> {
+fn normalize_rotate(raw: i64) -> i32 {
+    match raw.rem_euclid(360) {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+fn page_rotate_from_chain(objects: &BTreeMap<u32, PdfObject<'_>>, chain: &[u32]) -> i32 {
+    let mut rotate = 0i32;
+    for &node_num in chain {
+        if let Some(obj) = objects.get(&node_num) {
+            if let Some(val) = dict_lookup(&obj.dict, b"/Rotate") {
+                if let Some(deg) = parse_i64(resolve_ref_slice(objects, val)) {
+                    rotate = normalize_rotate(deg);
+                }
+            }
+        }
+    }
+    rotate
+}
+
+fn collect_pages(
+    objects: &BTreeMap<u32, PdfObject<'_>>,
+    trailer_root: Option<u32>,
+) -> Vec<PageSpec> {
     let mut ordered = Vec::new();
     let mut visited = BTreeSet::new();
 
-    if let Some(catalog) = objects
-        .values()
-        .find(|o| is_dict_type(&o.dict, b"/Catalog"))
-    {
+    let catalog = trailer_root
+        .and_then(|num| objects.get(&num))
+        .filter(|o| is_dict_type(&o.dict, b"/Catalog") || dict_lookup(&o.dict, b"/Pages").is_some())
+        .or_else(|| {
+            objects
+                .values()
+                .filter(|o| is_dict_type(&o.dict, b"/Catalog"))
+                .max_by_key(|o| o.file_offset)
+        });
+
+    if let Some(catalog) = catalog {
         if let Some(pages_ref) = first_indirect_ref_after(&catalog.dict, b"/Pages") {
             walk_page_tree(objects, pages_ref, &[], &mut visited, &mut ordered);
         }
@@ -1078,9 +2110,11 @@ fn collect_pages(objects: &BTreeMap<u32, PdfObject<'_>>) -> Vec<PageSpec> {
                     cur = parent;
                 }
                 chain.reverse();
+                let rotate = page_rotate_from_chain(objects, &chain);
                 ordered.push(PageSpec {
                     content_streams: content_refs(objects, &obj.dict),
                     resources_chain: chain,
+                    rotate,
                 });
             }
         }
@@ -1106,9 +2140,11 @@ fn walk_page_tree(
     chain.push(node_num);
 
     if is_dict_type(&obj.dict, b"/Page") {
+        let rotate = page_rotate_from_chain(objects, &chain);
         out.push(PageSpec {
             content_streams: content_refs(objects, &obj.dict),
             resources_chain: chain,
+            rotate,
         });
         return;
     }
@@ -1203,6 +2239,205 @@ fn parse_indirect_ref(slice: &[u8]) -> Option<(u32, usize)> {
 
 // --- Stream Decompression & Predictors ---
 
+fn decode_object_stream(
+    objects: &BTreeMap<u32, PdfObject<'_>>,
+    obj: &PdfObject<'_>,
+    raw: &[u8],
+    crypt: Option<&PdfCrypt>,
+    budget: &mut DecodeBudget,
+) -> Result<Vec<u8>, &'static str> {
+    let decrypted: Cow<'_, [u8]> = if let Some(c) = crypt {
+        if obj.in_objstm {
+            Cow::Borrowed(raw)
+        } else {
+            Cow::Owned(c.decrypt_stream(obj.num, obj.gen_num, &obj.dict, raw)?)
+        }
+    } else {
+        Cow::Borrowed(raw)
+    };
+    decode_stream(objects, &obj.dict, &decrypted, budget)
+}
+
+fn inflate_flate_resilient(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, MAX_STREAM_DECOMPRESSED) {
+        Ok(buf) => return Ok(buf),
+        Err(err) if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            return Err("stream_over_budget");
+        }
+        Err(_) => {}
+    }
+
+    let mut trimmed = raw;
+    while let Some(&first) = trimmed.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            trimmed = &trimmed[1..];
+        } else {
+            break;
+        }
+    }
+    if trimmed.len() != raw.len() && !trimmed.is_empty() {
+        match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+            trimmed,
+            MAX_STREAM_DECOMPRESSED,
+        ) {
+            Ok(buf) => return Ok(buf),
+            Err(err) if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                return Err("stream_over_budget");
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Fallback for real-world PDFs with valid 2-byte zlib header but missing/corrupt Adler-32 trailer
+    if trimmed.len() >= 3 {
+        let cmf = trimmed[0];
+        let flg = trimmed[1];
+        let check = (u16::from(cmf) << 8) | u16::from(flg);
+        if (cmf & 0x0F) == 8 && check.is_multiple_of(31) {
+            let hdr_len = if (flg & 0x20) != 0 { 6 } else { 2 };
+            if hdr_len < trimmed.len() {
+                match miniz_oxide::inflate::decompress_to_vec_with_limit(
+                    &trimmed[hdr_len..],
+                    MAX_STREAM_DECOMPRESSED,
+                ) {
+                    Ok(buf) => return Ok(buf),
+                    Err(err) if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                        return Err("stream_over_budget");
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    // Final fallback: raw RFC 1951 deflate stream without zlib wrapper
+    match miniz_oxide::inflate::decompress_to_vec_with_limit(trimmed, MAX_STREAM_DECOMPRESSED) {
+        Ok(buf) => Ok(buf),
+        Err(err) if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            Err("stream_over_budget")
+        }
+        Err(_) => Err("flate_decode_failed"),
+    }
+}
+
+fn decode_lzw(raw: &[u8], early_change: usize) -> Result<Vec<u8>, &'static str> {
+    let mut bit_buf: u64 = 0;
+    let mut bit_count: u32 = 0;
+    let mut pos = 0usize;
+
+    let read_code =
+        |bits: u32, pos: &mut usize, bit_buf: &mut u64, bit_count: &mut u32| -> Option<u16> {
+            while *bit_count < bits {
+                if *pos >= raw.len() {
+                    return None;
+                }
+                *bit_buf = (*bit_buf << 8) | u64::from(raw[*pos]);
+                *bit_count += 8;
+                *pos += 1;
+            }
+            *bit_count -= bits;
+            let mask = (1u64 << bits) - 1;
+            Some(((*bit_buf >> *bit_count) & mask) as u16)
+        };
+
+    let mut table: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    let init_table = |t: &mut Vec<Vec<u8>>| {
+        t.clear();
+        for b in 0u8..=255 {
+            t.push(vec![b]);
+        }
+        t.push(Vec::new()); // 256: Clear
+        t.push(Vec::new()); // 257: EOD
+    };
+    init_table(&mut table);
+
+    let mut code_size: u32 = 9;
+    let mut prev: Option<Vec<u8>> = None;
+    let mut out = Vec::new();
+
+    while let Some(code) = read_code(code_size, &mut pos, &mut bit_buf, &mut bit_count) {
+        if code == 256 {
+            init_table(&mut table);
+            code_size = 9;
+            prev = None;
+            continue;
+        }
+        if code == 257 {
+            break;
+        }
+        let code_idx = usize::from(code);
+        let entry = if code_idx < table.len() {
+            table[code_idx].clone()
+        } else if code_idx == table.len() {
+            let Some(ref p) = prev else {
+                return Err("stream_decode_failed");
+            };
+            let mut next = p.clone();
+            if let Some(&first) = p.first() {
+                next.push(first);
+            }
+            next
+        } else {
+            return Err("stream_decode_failed");
+        };
+
+        if out.len().saturating_add(entry.len()) > MAX_STREAM_DECOMPRESSED {
+            return Err("stream_over_budget");
+        }
+        out.extend_from_slice(&entry);
+
+        if let Some(ref p) = prev {
+            if table.len() < 4096 {
+                let mut new_entry = p.clone();
+                if let Some(&first) = entry.first() {
+                    new_entry.push(first);
+                }
+                table.push(new_entry);
+                if code_size < 12 && table.len() + early_change == (1usize << code_size) {
+                    code_size += 1;
+                }
+            }
+        }
+        prev = Some(entry);
+    }
+
+    Ok(out)
+}
+
+fn decode_run_length(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let len = raw[i];
+        i += 1;
+        if len == 128 {
+            break;
+        } else if len < 128 {
+            let count = usize::from(len) + 1;
+            if i + count > raw.len() {
+                return Err("stream_decode_failed");
+            }
+            if out.len().saturating_add(count) > MAX_STREAM_DECOMPRESSED {
+                return Err("stream_over_budget");
+            }
+            out.extend_from_slice(&raw[i..i + count]);
+            i += count;
+        } else {
+            let count = 257usize - usize::from(len);
+            if i >= raw.len() {
+                return Err("stream_decode_failed");
+            }
+            let val = raw[i];
+            i += 1;
+            if out.len().saturating_add(count) > MAX_STREAM_DECOMPRESSED {
+                return Err("stream_over_budget");
+            }
+            out.resize(out.len() + count, val);
+        }
+    }
+    Ok(out)
+}
+
 fn decode_stream(
     objects: &BTreeMap<u32, PdfObject<'_>>,
     dict: &[u8],
@@ -1258,18 +2493,39 @@ fn decode_stream(
         let parms = parms_list.get(idx).copied().flatten();
         let next = match filter {
             b"/FlateDecode" | b"/Fl" => {
-                let mut inflated = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
-                    &current,
-                    MAX_STREAM_DECOMPRESSED,
-                )
-                .map_err(|_| "flate_decode_failed")?;
+                let mut inflated = inflate_flate_resilient(&current)?;
                 if let Some(p_dict) = parms {
                     inflated = apply_predictor(objects, p_dict, &inflated)?;
                 }
                 inflated
             }
+            b"/LZWDecode" | b"/LZW" => {
+                let early_change = parms
+                    .and_then(|p| dict_lookup(p, b"/EarlyChange"))
+                    .and_then(|v| parse_i64(resolve_ref_slice(objects, v)))
+                    .map_or(1usize, |v| if v == 0 { 0 } else { 1 });
+                let mut decoded = decode_lzw(&current, early_change)?;
+                if let Some(p_dict) = parms {
+                    decoded = apply_predictor(objects, p_dict, &decoded)?;
+                }
+                decoded
+            }
+            b"/RunLengthDecode" | b"/RL" => decode_run_length(&current)?,
             b"/ASCIIHexDecode" | b"/AHx" => decode_ascii_hex(&current)?,
             b"/ASCII85Decode" | b"/A85" => decode_ascii85(&current)?,
+            b"/Crypt" => {
+                let is_identity = match parms
+                    .and_then(|p| dict_lookup(p, b"/Name"))
+                    .and_then(parse_name_token)
+                {
+                    None | Some(b"/Identity") => true,
+                    Some(_) => false,
+                };
+                if !is_identity {
+                    return Err("unsupported_pdf_filter");
+                }
+                current.to_vec()
+            }
             _ => return Err("unsupported_pdf_filter"),
         };
         current = Cow::Owned(next);
@@ -1526,7 +2782,7 @@ impl PageResources {
         let slot = self.fonts.get(name?)?;
         match slot {
             FontSlot::Cached(num) => cache.get(num),
-            FontSlot::Inline(info) => Some(info),
+            FontSlot::Inline(info) => Some(info.as_ref()),
         }
     }
 }
@@ -1534,7 +2790,7 @@ impl PageResources {
 #[derive(Clone, Debug)]
 enum FontSlot {
     Cached(u32),
-    Inline(FontInfo),
+    Inline(Box<FontInfo>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1544,6 +2800,11 @@ enum BaseEncoding {
     MacRoman,
     Standard,
     Identity,
+    Utf16Be,
+    Gb18030,
+    Big5,
+    ShiftJis,
+    EucKr,
 }
 
 #[derive(Clone, Debug)]
@@ -1551,6 +2812,11 @@ struct FontInfo {
     to_unicode: Option<ToUnicodeCmap>,
     base_encoding: BaseEncoding,
     differences: BTreeMap<u8, String>,
+    is_type0: bool,
+    simple_widths: Option<(u8, Vec<f64>)>,
+    cid_default_width: Option<f64>,
+    cid_widths: BTreeMap<u16, f64>,
+    cid_width_ranges: Vec<(u16, u16, f64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1568,9 +2834,11 @@ impl ToUnicodeCmap {
         if let Some(s) = self.map_1.get(&code) {
             return Some(s.clone());
         }
-        for (lo, hi, base_units) in &self.ranges_1 {
-            if *lo <= code && code <= *hi {
-                return Some(increment_utf16_units(base_units, u16::from(code - *lo)));
+        let pos = self.ranges_1.partition_point(|&(lo, _, _)| lo <= code);
+        if pos > 0 {
+            let (lo, hi, ref base_units) = self.ranges_1[pos - 1];
+            if lo <= code && code <= hi {
+                return Some(increment_utf16_units(base_units, u16::from(code - lo)));
             }
         }
         None
@@ -1580,9 +2848,11 @@ impl ToUnicodeCmap {
         if let Some(s) = self.map_2.get(&code) {
             return Some(s.clone());
         }
-        for (lo, hi, base_units) in &self.ranges_2 {
-            if *lo <= code && code <= *hi {
-                return Some(increment_utf16_units(base_units, code - *lo));
+        let pos = self.ranges_2.partition_point(|&(lo, _, _)| lo <= code);
+        if pos > 0 {
+            let (lo, hi, ref base_units) = self.ranges_2[pos - 1];
+            if lo <= code && code <= hi {
+                return Some(increment_utf16_units(base_units, code - lo));
             }
         }
         None
@@ -1590,6 +2860,12 @@ impl ToUnicodeCmap {
 
     fn in_cs_1(&self, b: u8) -> bool {
         self.cs_1.iter().any(|&(lo, hi)| lo <= b && b <= hi)
+    }
+
+    fn in_cs_2_high_byte(&self, b: u8) -> bool {
+        self.cs_2
+            .iter()
+            .any(|&(lo, hi)| (lo >> 8) as u8 <= b && b <= (hi >> 8) as u8)
     }
 
     fn has_1byte(&self) -> bool {
@@ -1600,19 +2876,22 @@ impl ToUnicodeCmap {
         !self.map_2.is_empty() || !self.ranges_2.is_empty() || !self.cs_2.is_empty()
     }
 
-    fn decode(&self, raw: &[u8], fallback: Option<&FontInfo>) -> String {
+    fn decode(&self, raw: &[u8], fallback: Option<&FontInfo>) -> (String, usize) {
         let has_1 = self.has_1byte();
         let has_2 = self.has_2byte();
         let mut out = String::new();
+        let mut unmapped = 0usize;
 
         if has_2 && !has_1 {
             for chunk in raw.as_chunks::<2>().0 {
                 let code = u16::from_be_bytes(*chunk);
                 if let Some(s) = self.lookup_2(code) {
                     out.push_str(&s);
+                } else {
+                    unmapped += 1;
                 }
             }
-            return out;
+            return (out, unmapped);
         }
 
         if has_1 && !has_2 {
@@ -1620,19 +2899,32 @@ impl ToUnicodeCmap {
                 if let Some(s) = self.lookup_1(b) {
                     out.push_str(&s);
                 } else if let Some(font) = fallback {
-                    out.push_str(&font.decode_single_byte(b));
+                    if font.base_encoding == BaseEncoding::Identity {
+                        unmapped += 1;
+                    } else {
+                        out.push_str(&font.decode_single_byte(b));
+                    }
+                } else {
+                    unmapped += 1;
                 }
             }
-            return out;
+            return (out, unmapped);
         }
 
         let mut i = 0usize;
         while i < raw.len() {
-            if !self.cs_1.is_empty() && self.in_cs_1(raw[i]) {
+            // Only force 1-byte decode when codespace 1 is disjoint from 2-byte high bytes
+            if !self.cs_1.is_empty() && self.in_cs_1(raw[i]) && !self.in_cs_2_high_byte(raw[i]) {
                 if let Some(s) = self.lookup_1(raw[i]) {
                     out.push_str(&s);
                 } else if let Some(font) = fallback {
-                    out.push_str(&font.decode_single_byte(raw[i]));
+                    if font.base_encoding != BaseEncoding::Identity {
+                        out.push_str(&font.decode_single_byte(raw[i]));
+                    } else {
+                        unmapped += 1;
+                    }
+                } else {
+                    unmapped += 1;
                 }
                 i += 1;
                 continue;
@@ -1650,11 +2942,15 @@ impl ToUnicodeCmap {
             } else if let Some(font) = fallback {
                 if font.base_encoding != BaseEncoding::Identity {
                     out.push_str(&font.decode_single_byte(raw[i]));
+                } else {
+                    unmapped += 1;
                 }
+            } else {
+                unmapped += 1;
             }
             i += 1;
         }
-        out
+        (out, unmapped)
     }
 }
 
@@ -1662,11 +2958,18 @@ fn increment_utf16_units(base_units: &[u16], delta: u16) -> String {
     if base_units.is_empty() {
         return String::new();
     }
-    let mut units = base_units.to_vec();
-    if let Some(last) = units.last_mut() {
-        *last = last.wrapping_add(delta);
+    if delta == 0 {
+        return String::from_utf16_lossy(base_units);
     }
-    String::from_utf16_lossy(&units)
+    // Decode UTF-16BE to Unicode scalars so surrogate pairs increment cleanly without wrapping
+    let mut chars: Vec<char> = char::decode_utf16(base_units.iter().copied())
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect();
+    if let Some(last) = chars.last_mut() {
+        let next_cp = u32::from(*last).saturating_add(u32::from(delta));
+        *last = char::from_u32(next_cp).unwrap_or('\u{FFFD}');
+    }
+    chars.into_iter().collect()
 }
 
 fn parse_utf16be_units(bytes: &[u8]) -> Vec<u16> {
@@ -1684,6 +2987,7 @@ fn parse_utf16be_units(bytes: &[u8]) -> Vec<u16> {
 fn load_resources_from_slice(
     objects: &BTreeMap<u32, PdfObject<'_>>,
     res_val: &[u8],
+    crypt: Option<&PdfCrypt>,
     font_cache: &mut BTreeMap<u32, FontInfo>,
     budget: &mut DecodeBudget,
     out: &mut PageResources,
@@ -1699,7 +3003,7 @@ fn load_resources_from_slice(
                     {
                         if let Some(font_obj) = objects.get(&font_obj_num) {
                             let resolved_font = resolve_ref_slice(objects, &font_obj.dict);
-                            let info = parse_font_info(objects, resolved_font, budget)?;
+                            let info = parse_font_info(objects, resolved_font, crypt, budget)?;
                             entry.insert(info);
                         }
                     }
@@ -1707,8 +3011,8 @@ fn load_resources_from_slice(
                         out.fonts.insert(name, FontSlot::Cached(font_obj_num));
                     }
                 } else if trim_pdf_ws(v).starts_with(b"<<") {
-                    let info = parse_font_info(objects, v, budget)?;
-                    out.fonts.insert(name, FontSlot::Inline(info));
+                    let info = parse_font_info(objects, v, crypt, budget)?;
+                    out.fonts.insert(name, FontSlot::Inline(Box::new(info)));
                 }
             }
         }
@@ -1727,17 +3031,153 @@ fn load_resources_from_slice(
     Ok(())
 }
 
+fn classify_encoding_name(name: &[u8], is_type0: bool) -> BaseEncoding {
+    match name {
+        b"/WinAnsiEncoding" => BaseEncoding::WinAnsi,
+        b"/MacRomanEncoding" => BaseEncoding::MacRoman,
+        b"/StandardEncoding" => BaseEncoding::Standard,
+        b"/Identity-H" | b"/Identity-V" => BaseEncoding::Identity,
+        _ => {
+            let s = std::str::from_utf8(name).unwrap_or("");
+            if s.contains("UCS2") || s.contains("UTF16") {
+                BaseEncoding::Utf16Be
+            } else if s.starts_with("/GBK")
+                || s.starts_with("/GB-")
+                || s.starts_with("/GBpc")
+                || s.starts_with("/GBKp")
+            {
+                BaseEncoding::Gb18030
+            } else if s.starts_with("/ETen") || s.starts_with("/B5") || s.starts_with("/HKscs") {
+                BaseEncoding::Big5
+            } else if s.contains("RKSJ") || s.contains("SJIS") {
+                BaseEncoding::ShiftJis
+            } else if s.starts_with("/KSC") {
+                BaseEncoding::EucKr
+            } else if is_type0 {
+                BaseEncoding::Identity
+            } else {
+                BaseEncoding::WinAnsi
+            }
+        }
+    }
+}
+
+fn parse_f64_slice(slice: &[u8]) -> Option<f64> {
+    let v = std::str::from_utf8(trim_pdf_ws(slice))
+        .ok()?
+        .parse::<f64>()
+        .ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn parse_simple_widths(
+    objects: &BTreeMap<u32, PdfObject<'_>>,
+    font_dict: &[u8],
+) -> Option<(u8, Vec<f64>)> {
+    let first_char = dict_lookup(font_dict, b"/FirstChar")
+        .and_then(|v| resolve_usize(objects, v))
+        .and_then(|n| u8::try_from(n).ok())?;
+    let widths_val = dict_lookup(font_dict, b"/Widths")?;
+    let resolved = resolve_ref_slice(objects, widths_val);
+    let elems = parse_array_elements(resolved);
+    if elems.is_empty() || elems.len() > 256 {
+        return None;
+    }
+    let mut widths = Vec::with_capacity(elems.len());
+    for elem in elems {
+        widths.push(parse_f64_slice(elem).unwrap_or(500.0).clamp(0.0, 2000.0) / 1000.0);
+    }
+    Some((first_char, widths))
+}
+
+type CidWidthsSpec = (Option<f64>, BTreeMap<u16, f64>, Vec<(u16, u16, f64)>);
+
+fn parse_cid_widths(objects: &BTreeMap<u32, PdfObject<'_>>, font_dict: &[u8]) -> CidWidthsSpec {
+    let mut default_w = None;
+    let mut map = BTreeMap::new();
+    let mut ranges = Vec::new();
+
+    let Some(desc_val) = dict_lookup(font_dict, b"/DescendantFonts") else {
+        return (default_w, map, ranges);
+    };
+    let desc_arr = resolve_ref_slice(objects, desc_val);
+    let elems = parse_array_elements(desc_arr);
+    let Some(&first_desc) = elems.first() else {
+        return (default_w, map, ranges);
+    };
+    let cid_dict = resolve_ref_slice(objects, first_desc);
+    if !cid_dict.starts_with(b"<<") {
+        return (default_w, map, ranges);
+    }
+
+    default_w = Some(
+        dict_lookup(cid_dict, b"/DW")
+            .and_then(|v| parse_f64_slice(resolve_ref_slice(objects, v)))
+            .unwrap_or(1000.0)
+            .clamp(0.0, 2000.0)
+            / 1000.0,
+    );
+
+    if let Some(w_val) = dict_lookup(cid_dict, b"/W") {
+        let w_arr = resolve_ref_slice(objects, w_val);
+        let tokens = parse_array_elements(w_arr);
+        let mut i = 0usize;
+        let mut total_entries = 0usize;
+        while i + 1 < tokens.len() && total_entries < MAX_CID_WIDTH_ENTRIES {
+            let Some(c_first) = parse_nonneg_usize(tokens[i]).and_then(|v| u16::try_from(v).ok())
+            else {
+                i += 1;
+                continue;
+            };
+            let next_tok = trim_pdf_ws(tokens[i + 1]);
+            if next_tok.starts_with(b"[") {
+                let w_list = parse_array_elements(next_tok);
+                for (off, w_elem) in w_list.iter().enumerate() {
+                    if total_entries >= MAX_CID_WIDTH_ENTRIES {
+                        break;
+                    }
+                    if let (Some(cid), Some(w)) = (
+                        u16::try_from(usize::from(c_first) + off).ok(),
+                        parse_f64_slice(w_elem),
+                    ) {
+                        map.insert(cid, w.clamp(0.0, 2000.0) / 1000.0);
+                        total_entries += 1;
+                    }
+                }
+                i += 2;
+            } else if i + 2 < tokens.len() {
+                if let (Some(c_last), Some(w)) = (
+                    parse_nonneg_usize(next_tok).and_then(|v| u16::try_from(v).ok()),
+                    parse_f64_slice(tokens[i + 2]),
+                ) {
+                    if c_first <= c_last {
+                        ranges.push((c_first, c_last, w.clamp(0.0, 2000.0) / 1000.0));
+                        total_entries += 1;
+                    }
+                }
+                i += 3;
+            } else {
+                break;
+            }
+        }
+        ranges.sort_unstable_by_key(|&(lo, _, _)| lo);
+    }
+
+    (default_w, map, ranges)
+}
+
 fn parse_font_info(
     objects: &BTreeMap<u32, PdfObject<'_>>,
     font_dict: &[u8],
+    crypt: Option<&PdfCrypt>,
     budget: &mut DecodeBudget,
 ) -> Result<FontInfo, &'static str> {
     let mut to_unicode = None;
     if let Some(tu_val) = dict_lookup(font_dict, b"/ToUnicode") {
         if let Some((tu_num, _)) = parse_indirect_ref(trim_pdf_ws(tu_val)) {
             if let Some(tu_obj) = objects.get(&tu_num) {
-                if let Some(raw) = tu_obj.stream {
-                    match decode_stream(objects, &tu_obj.dict, raw, budget) {
+                if let Some(raw) = tu_obj.stream.as_deref() {
+                    match decode_object_stream(objects, tu_obj, raw, crypt, budget) {
                         Ok(cmap_bytes) => {
                             to_unicode = Some(parse_cmap(&cmap_bytes));
                         }
@@ -1751,7 +3191,8 @@ fn parse_font_info(
         }
     }
 
-    let mut base_encoding = if dict_has_name(font_dict, b"/Subtype", b"/Type0") {
+    let is_type0 = dict_has_name(font_dict, b"/Subtype", b"/Type0");
+    let mut base_encoding = if is_type0 {
         BaseEncoding::Identity
     } else {
         BaseEncoding::Default
@@ -1761,13 +3202,7 @@ fn parse_font_info(
     if let Some(enc_val) = dict_lookup(font_dict, b"/Encoding") {
         let enc_slice = resolve_ref_slice(objects, enc_val);
         if let Some(name) = parse_name_token(enc_slice) {
-            base_encoding = match name {
-                b"/WinAnsiEncoding" => BaseEncoding::WinAnsi,
-                b"/MacRomanEncoding" => BaseEncoding::MacRoman,
-                b"/StandardEncoding" => BaseEncoding::Standard,
-                b"/Identity-H" | b"/Identity-V" => BaseEncoding::Identity,
-                _ => BaseEncoding::WinAnsi,
-            };
+            base_encoding = classify_encoding_name(name, is_type0);
         } else if enc_slice.starts_with(b"<<") {
             base_encoding =
                 match dict_lookup(enc_slice, b"/BaseEncoding").and_then(parse_name_token) {
@@ -1782,10 +3217,26 @@ fn parse_font_info(
         }
     }
 
+    let simple_widths = if is_type0 {
+        None
+    } else {
+        parse_simple_widths(objects, font_dict)
+    };
+    let (cid_default_width, cid_widths, cid_width_ranges) = if is_type0 {
+        parse_cid_widths(objects, font_dict)
+    } else {
+        (None, BTreeMap::new(), Vec::new())
+    };
+
     Ok(FontInfo {
         to_unicode,
         base_encoding,
         differences,
+        is_type0,
+        simple_widths,
+        cid_default_width,
+        cid_widths,
+        cid_width_ranges,
     })
 }
 
@@ -2015,10 +3466,71 @@ fn parse_cmap(bytes: &[u8]) -> ToUnicodeCmap {
         }
     }
 
+    cmap.ranges_1.sort_unstable_by_key(|&(lo, _, _)| lo);
+    cmap.ranges_2.sort_unstable_by_key(|&(lo, _, _)| lo);
     cmap
 }
 
 impl FontInfo {
+    fn cid_width(&self, cid: u16) -> Option<f64> {
+        if let Some(&w) = self.cid_widths.get(&cid) {
+            return Some(w);
+        }
+        let pos = self
+            .cid_width_ranges
+            .partition_point(|&(lo, _, _)| lo <= cid);
+        if pos > 0 {
+            let (lo, hi, w) = self.cid_width_ranges[pos - 1];
+            if lo <= cid && cid <= hi {
+                return Some(w);
+            }
+        }
+        self.cid_default_width
+    }
+
+    fn measure_raw_em(&self, raw: &[u8], decoded: &str) -> (f64, bool) {
+        if self.is_type0
+            && (self.cid_default_width.is_some()
+                || !self.cid_widths.is_empty()
+                || !self.cid_width_ranges.is_empty())
+        {
+            let use_1byte = self
+                .to_unicode
+                .as_ref()
+                .is_some_and(|cm| cm.has_1byte() && !cm.has_2byte());
+            let mut sum = 0.0;
+            if use_1byte {
+                for &b in raw {
+                    sum += self.cid_width(u16::from(b)).unwrap_or(1.0);
+                }
+            } else {
+                for chunk in raw.as_chunks::<2>().0 {
+                    let cid = u16::from_be_bytes(*chunk);
+                    sum += self.cid_width(cid).unwrap_or(1.0);
+                }
+            }
+            return (sum, true);
+        }
+
+        if let Some((first_char, ref widths)) = self.simple_widths {
+            let mut sum = 0.0;
+            for &b in raw {
+                if b >= first_char {
+                    let idx = usize::from(b - first_char);
+                    if let Some(&w) = widths.get(idx) {
+                        sum += w;
+                        continue;
+                    }
+                }
+                sum += approx_char_em(char::from(b));
+            }
+            return (sum, true);
+        }
+
+        let sum = decoded.chars().map(approx_char_em).sum();
+        (sum, false)
+    }
+
     fn decode_single_byte(&self, b: u8) -> String {
         if let Some(mapped) = self.differences.get(&b) {
             return mapped.clone();
@@ -2026,19 +3538,21 @@ impl FontInfo {
         let ch = match self.base_encoding {
             BaseEncoding::MacRoman => macroman_char(b),
             BaseEncoding::Standard => standard_encoding_char(b),
-            BaseEncoding::Default | BaseEncoding::WinAnsi | BaseEncoding::Identity => {
-                win1252_char(b)
-            }
+            BaseEncoding::Default
+            | BaseEncoding::WinAnsi
+            | BaseEncoding::Identity
+            | BaseEncoding::Utf16Be
+            | BaseEncoding::Gb18030
+            | BaseEncoding::Big5
+            | BaseEncoding::ShiftJis
+            | BaseEncoding::EucKr => win1252_char(b),
         };
         ch.to_string()
     }
 
-    fn decode_bytes(&self, raw: &[u8]) -> String {
+    fn decode_bytes(&self, raw: &[u8]) -> (String, usize) {
         if let Some(cmap) = &self.to_unicode {
             return cmap.decode(raw, Some(self));
-        }
-        if raw.is_ascii() && self.differences.is_empty() {
-            return std::str::from_utf8(raw).unwrap_or("").to_string();
         }
         if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
             let units: Vec<u16> = raw[2..]
@@ -2047,22 +3561,65 @@ impl FontInfo {
                 .iter()
                 .map(|c| u16::from_be_bytes(*c))
                 .collect();
-            return String::from_utf16_lossy(&units);
+            return (String::from_utf16_lossy(&units), 0);
+        }
+        match self.base_encoding {
+            BaseEncoding::Utf16Be => {
+                let units: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect();
+                return (String::from_utf16_lossy(&units), 0);
+            }
+            BaseEncoding::Gb18030 => {
+                let (s, _, _) = encoding_rs::GB18030.decode(raw);
+                return (s.into_owned(), 0);
+            }
+            BaseEncoding::Big5 => {
+                let (s, _, _) = encoding_rs::BIG5.decode(raw);
+                return (s.into_owned(), 0);
+            }
+            BaseEncoding::ShiftJis => {
+                let (s, _, _) = encoding_rs::SHIFT_JIS.decode(raw);
+                return (s.into_owned(), 0);
+            }
+            BaseEncoding::EucKr => {
+                let (s, _, _) = encoding_rs::EUC_KR.decode(raw);
+                return (s.into_owned(), 0);
+            }
+            BaseEncoding::Identity => {
+                // Never decode unmapped CID/Identity-H glyph IDs as Win-1252 mojibake
+                let count = if raw.is_empty() {
+                    0
+                } else {
+                    (raw.len() / 2).max(1)
+                };
+                return (String::new(), count);
+            }
+            BaseEncoding::Default
+            | BaseEncoding::WinAnsi
+            | BaseEncoding::MacRoman
+            | BaseEncoding::Standard => {}
+        }
+        if raw.is_ascii() && self.differences.is_empty() {
+            return (std::str::from_utf8(raw).unwrap_or("").to_string(), 0);
         }
         if self.base_encoding == BaseEncoding::Default && self.differences.is_empty() {
             if let Ok(utf8) = std::str::from_utf8(raw) {
-                return utf8.to_string();
+                return (utf8.to_string(), 0);
             }
         }
         let mut out = String::with_capacity(raw.len());
         for &b in raw {
             out.push_str(&self.decode_single_byte(b));
         }
-        out
+        (out, 0)
     }
 }
 
-fn decode_text_with_font(raw: &[u8], font: Option<&FontInfo>) -> String {
+fn decode_text_with_font(raw: &[u8], font: Option<&FontInfo>) -> (String, usize) {
     if let Some(info) = font {
         return info.decode_bytes(raw);
     }
@@ -2073,12 +3630,12 @@ fn decode_text_with_font(raw: &[u8], font: Option<&FontInfo>) -> String {
             .iter()
             .map(|c| u16::from_be_bytes(*c))
             .collect();
-        return String::from_utf16_lossy(&units);
+        return (String::from_utf16_lossy(&units), 0);
     }
     if let Ok(utf8) = std::str::from_utf8(raw) {
-        return utf8.to_string();
+        return (utf8.to_string(), 0);
     }
-    raw.iter().map(|&b| win1252_char(b)).collect()
+    (raw.iter().map(|&b| win1252_char(b)).collect(), 0)
 }
 
 fn win1252_char(b: u8) -> char {
@@ -2309,12 +3866,28 @@ fn glyph_name_to_str(name: &str) -> Option<String> {
     if let Some(s) = static_hit {
         return Some(s.to_string());
     }
+    // Strip OpenType variant suffix (e.g. `zero.tnum`, `dollar.osf`, `A.sc`) per AGL spec
+    if let Some((base, _)) = name.split_once('.') {
+        if !base.is_empty() && base != name {
+            if let Some(s) = glyph_name_to_str(base) {
+                return Some(s);
+            }
+        }
+    }
     if let Some(hex) = name.strip_prefix("uni") {
-        if hex.len() == 4 {
-            if let Ok(cp) = u32::from_str_radix(hex, 16) {
-                if let Some(ch) = char::from_u32(cp) {
-                    return Some(ch.to_string());
+        if hex.len() >= 4 && hex.len().is_multiple_of(4) && hex.len() <= 32 {
+            let mut units = Vec::with_capacity(hex.len() / 4);
+            let mut ok = true;
+            for i in (0..hex.len()).step_by(4) {
+                if let Ok(u) = u16::from_str_radix(&hex[i..i + 4], 16) {
+                    units.push(u);
+                } else {
+                    ok = false;
+                    break;
                 }
+            }
+            if ok && !units.is_empty() {
+                return Some(String::from_utf16_lossy(&units));
             }
         }
     }
@@ -2372,52 +3945,92 @@ impl Default for GraphicsState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PositionedSpan {
     x: f64,
     y: f64,
     end_x: f64,
     font_size: f64,
+    used_real_widths: bool,
     seq: usize,
     text: String,
 }
 
+struct PageExtractResult {
+    flat_lines: Vec<String>,
+    layout_lines: Vec<String>,
+    has_image_xobjects: bool,
+    unmapped_glyph_runs: usize,
+    skipped_bad_xobjects: usize,
+}
+
 struct ExecContext<'a, 'b> {
     objects: &'a BTreeMap<u32, PdfObject<'b>>,
+    crypt: Option<&'a PdfCrypt>,
     font_cache: &'a mut BTreeMap<u32, FontInfo>,
+    xobj_cache: &'a mut BTreeMap<u32, Vec<u8>>,
     budget: &'a mut DecodeBudget,
+    page_rotate: i32,
     active_xobjects: Vec<u32>,
+    xobject_invocations: usize,
     positioned_spans: Vec<PositionedSpan>,
     unpositioned_lines: Vec<String>,
     unpositioned_buf: String,
+    has_image_xobjects: bool,
+    unmapped_glyph_runs: usize,
+    skipped_bad_xobjects: usize,
     next_seq: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_page_lines(
     objects: &BTreeMap<u32, PdfObject<'_>>,
     stream: &[u8],
     page_res: &PageResources,
+    page_rotate: i32,
+    crypt: Option<&PdfCrypt>,
     font_cache: &mut BTreeMap<u32, FontInfo>,
+    xobj_cache: &mut BTreeMap<u32, Vec<u8>>,
     budget: &mut DecodeBudget,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<PageExtractResult, &'static str> {
     if stream.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PageExtractResult {
+            flat_lines: Vec::new(),
+            layout_lines: Vec::new(),
+            has_image_xobjects: false,
+            unmapped_glyph_runs: 0,
+            skipped_bad_xobjects: 0,
+        });
     }
     let mut ctx = ExecContext {
         objects,
+        crypt,
         font_cache,
+        xobj_cache,
         budget,
+        page_rotate,
         active_xobjects: Vec::new(),
+        xobject_invocations: 0,
         positioned_spans: Vec::new(),
         unpositioned_lines: Vec::new(),
         unpositioned_buf: String::new(),
+        has_image_xobjects: false,
+        unmapped_glyph_runs: 0,
+        skipped_bad_xobjects: 0,
         next_seq: 0,
     };
     execute_content_stream(stream, page_res, GraphicsState::default(), 0, &mut ctx)?;
 
-    let mut out = cluster_positioned_spans(ctx.positioned_spans);
-    out.extend(ctx.unpositioned_lines);
-    Ok(out)
+    let (mut flat_lines, mut layout_lines) = cluster_positioned_spans(ctx.positioned_spans);
+    flat_lines.extend(ctx.unpositioned_lines.iter().cloned());
+    layout_lines.extend(ctx.unpositioned_lines);
+    Ok(PageExtractResult {
+        flat_lines,
+        layout_lines,
+        has_image_xobjects: ctx.has_image_xobjects,
+        unmapped_glyph_runs: ctx.unmapped_glyph_runs,
+        skipped_bad_xobjects: ctx.skipped_bad_xobjects,
+    })
 }
 
 fn execute_content_stream(
@@ -2439,6 +4052,9 @@ fn execute_content_stream(
         match tok {
             Token::Op(op) => {
                 match op.as_str() {
+                    "BI_SKIP" => {
+                        ctx.has_image_xobjects = true;
+                    }
                     "q" => {
                         if gs_stack.len() < MAX_GS_DEPTH {
                             gs_stack.push(gs.clone());
@@ -2568,16 +4184,26 @@ fn execute_content_stream(
                     "Tj" if in_text => {
                         if let Some(Token::Str(raw)) = operands.last() {
                             let font = res.resolve_font(gs.font_name.as_deref(), ctx.font_cache);
-                            let text = decode_text_with_font(raw, font);
-                            record_text_run(&text, 0.0, &gs, has_bt_pos, &mut tm, ctx);
+                            let (text, unmapped) = decode_text_with_font(raw, font);
+                            ctx.unmapped_glyph_runs =
+                                ctx.unmapped_glyph_runs.saturating_add(unmapped);
+                            let (raw_em, real_w) = measure_text_em(raw, &text, font);
+                            record_text_run(
+                                &text, raw_em, 0.0, real_w, &gs, has_bt_pos, &mut tm, ctx,
+                            );
                         }
                     }
                     "'" if in_text => {
                         advance_next_line(&gs, has_bt_pos, &mut tlm, &mut tm, ctx);
                         if let Some(Token::Str(raw)) = operands.last() {
                             let font = res.resolve_font(gs.font_name.as_deref(), ctx.font_cache);
-                            let text = decode_text_with_font(raw, font);
-                            record_text_run(&text, 0.0, &gs, has_bt_pos, &mut tm, ctx);
+                            let (text, unmapped) = decode_text_with_font(raw, font);
+                            ctx.unmapped_glyph_runs =
+                                ctx.unmapped_glyph_runs.saturating_add(unmapped);
+                            let (raw_em, real_w) = measure_text_em(raw, &text, font);
+                            record_text_run(
+                                &text, raw_em, 0.0, real_w, &gs, has_bt_pos, &mut tm, ctx,
+                            );
                         }
                     }
                     "\"" if in_text => {
@@ -2591,40 +4217,111 @@ fn execute_content_stream(
                                 advance_next_line(&gs, has_bt_pos, &mut tlm, &mut tm, ctx);
                                 let font =
                                     res.resolve_font(gs.font_name.as_deref(), ctx.font_cache);
-                                let text = decode_text_with_font(raw, font);
-                                record_text_run(&text, 0.0, &gs, has_bt_pos, &mut tm, ctx);
+                                let (text, unmapped) = decode_text_with_font(raw, font);
+                                ctx.unmapped_glyph_runs =
+                                    ctx.unmapped_glyph_runs.saturating_add(unmapped);
+                                let (raw_em, real_w) = measure_text_em(raw, &text, font);
+                                record_text_run(
+                                    &text, raw_em, 0.0, real_w, &gs, has_bt_pos, &mut tm, ctx,
+                                );
                             }
                         }
                     }
                     "TJ" if in_text => {
                         if let Some(Token::Array(items)) = operands.last() {
-                            let font = res.resolve_font(gs.font_name.as_deref(), ctx.font_cache);
-                            let mut combined = String::new();
-                            let mut pending_space = false;
-                            let mut kern_units = 0.0;
+                            let mut seg_buf = String::new();
+                            let mut seg_raw_em = 0.0;
+                            let mut seg_kern_em = 0.0;
+                            let mut seg_real_w = false;
+                            let mut pending_offset: Option<f64> = None;
+
                             for item in items {
                                 match item {
                                     ArrayItem::Str(raw) => {
-                                        let piece = decode_text_with_font(raw, font);
-                                        if pending_space
-                                            && !combined.is_empty()
-                                            && !combined.ends_with(' ')
-                                            && !piece.starts_with(' ')
-                                        {
-                                            combined.push(' ');
+                                        let (piece, unmapped, piece_em, real_w) = {
+                                            let font = res.resolve_font(
+                                                gs.font_name.as_deref(),
+                                                ctx.font_cache,
+                                            );
+                                            let (piece, unmapped) =
+                                                decode_text_with_font(raw, font);
+                                            let (piece_em, real_w) =
+                                                measure_text_em(raw, &piece, font);
+                                            (piece, unmapped, piece_em, real_w)
+                                        };
+                                        ctx.unmapped_glyph_runs =
+                                            ctx.unmapped_glyph_runs.saturating_add(unmapped);
+                                        seg_real_w |= real_w;
+                                        if let Some(off) = pending_offset.take() {
+                                            let both_cjk = seg_buf
+                                                .chars()
+                                                .next_back()
+                                                .is_some_and(is_cjk_ideograph)
+                                                && piece
+                                                    .chars()
+                                                    .next()
+                                                    .is_some_and(is_cjk_ideograph);
+                                            let space_thresh =
+                                                if both_cjk { -600.0 } else { -180.0 };
+                                            if off < space_thresh
+                                                && !seg_buf.is_empty()
+                                                && !seg_buf.ends_with(' ')
+                                                && !piece.starts_with(' ')
+                                            {
+                                                seg_buf.push(' ');
+                                            }
                                         }
-                                        pending_space = false;
-                                        combined.push_str(&piece);
+                                        seg_raw_em += piece_em;
+                                        seg_buf.push_str(&piece);
                                     }
                                     ArrayItem::Num(offset) => {
-                                        kern_units += -*offset / 1000.0;
-                                        if *offset < -180.0 {
-                                            pending_space = true;
+                                        if has_bt_pos && (*offset <= -1000.0 || *offset > 200.0) {
+                                            if !seg_buf.is_empty() {
+                                                record_text_run(
+                                                    &seg_buf,
+                                                    seg_raw_em,
+                                                    seg_kern_em,
+                                                    seg_real_w,
+                                                    &gs,
+                                                    has_bt_pos,
+                                                    &mut tm,
+                                                    ctx,
+                                                );
+                                                seg_buf.clear();
+                                                seg_raw_em = 0.0;
+                                                seg_kern_em = 0.0;
+                                            } else if seg_kern_em.abs() > 1e-6 {
+                                                advance_tm_horizontal(seg_kern_em, &gs, &mut tm);
+                                                seg_kern_em = 0.0;
+                                            }
+                                            advance_tm_horizontal(-*offset / 1000.0, &gs, &mut tm);
+                                            pending_offset = None;
+                                        } else {
+                                            seg_kern_em += -*offset / 1000.0;
+                                            if *offset < -180.0 {
+                                                pending_offset = Some(
+                                                    pending_offset
+                                                        .map_or(*offset, |p| p.min(*offset)),
+                                                );
+                                            }
                                         }
                                     }
                                 }
                             }
-                            record_text_run(&combined, kern_units, &gs, has_bt_pos, &mut tm, ctx);
+                            if !seg_buf.is_empty() {
+                                record_text_run(
+                                    &seg_buf,
+                                    seg_raw_em,
+                                    seg_kern_em,
+                                    seg_real_w,
+                                    &gs,
+                                    has_bt_pos,
+                                    &mut tm,
+                                    ctx,
+                                );
+                            } else if seg_kern_em.abs() > 1e-6 && has_bt_pos {
+                                advance_tm_horizontal(seg_kern_em, &gs, &mut tm);
+                            }
                         }
                     }
                     "Do" => {
@@ -2658,19 +4355,45 @@ fn invoke_form_xobject(
     depth: usize,
     ctx: &mut ExecContext<'_, '_>,
 ) -> Result<(), &'static str> {
-    if depth >= MAX_XOBJECT_DEPTH || ctx.active_xobjects.contains(&xobj_num) {
+    if depth >= MAX_XOBJECT_DEPTH
+        || ctx.xobject_invocations >= MAX_XOBJECT_INVOCATIONS
+        || ctx.active_xobjects.contains(&xobj_num)
+    {
         return Ok(());
     }
     let Some(xobj) = ctx.objects.get(&xobj_num) else {
         return Ok(());
     };
+    if dict_has_name(&xobj.dict, b"/Subtype", b"/Image") {
+        ctx.has_image_xobjects = true;
+        return Ok(());
+    }
     if !dict_has_name(&xobj.dict, b"/Subtype", b"/Form") {
         return Ok(());
     }
-    let Some(raw) = xobj.stream else {
+    let Some(raw) = xobj.stream.as_deref() else {
         return Ok(());
     };
-    let decoded = decode_stream(ctx.objects, &xobj.dict, raw, ctx.budget)?;
+
+    ctx.xobject_invocations += 1;
+    let decoded = if let Some(cached) = ctx.xobj_cache.get(&xobj_num) {
+        cached.clone()
+    } else {
+        match decode_object_stream(ctx.objects, xobj, raw, ctx.crypt, ctx.budget) {
+            Ok(buf) => {
+                ctx.xobj_cache.insert(xobj_num, buf.clone());
+                buf
+            }
+            Err(reason @ ("decompressed_budget_exceeded" | "stream_over_budget")) => {
+                return Err(reason);
+            }
+            Err(_) => {
+                // Non-budget error in a decorative Form XObject (logo/seal) must not abort the page
+                ctx.skipped_bad_xobjects = ctx.skipped_bad_xobjects.saturating_add(1);
+                return Ok(());
+            }
+        }
+    };
     if decoded.is_empty() {
         return Ok(());
     }
@@ -2690,6 +4413,7 @@ fn invoke_form_xobject(
         load_resources_from_slice(
             ctx.objects,
             res_val,
+            ctx.crypt,
             ctx.font_cache,
             ctx.budget,
             &mut child_res,
@@ -2737,6 +4461,15 @@ fn mat_mul(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+fn page_rotate_matrix(rotate: i32) -> [f64; 6] {
+    match rotate {
+        90 => [0.0, -1.0, 1.0, 0.0, 0.0, 0.0],
+        180 => [-1.0, 0.0, 0.0, -1.0, 0.0, 0.0],
+        270 => [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
+        _ => IDENTITY_MAT,
+    }
+}
+
 fn default_line_step(font_size: f64) -> f64 {
     let abs = font_size.abs();
     if abs > 1e-6 {
@@ -2773,6 +4506,13 @@ fn flush_unpositioned(ctx: &mut ExecContext<'_, '_>) {
     ctx.unpositioned_buf.clear();
 }
 
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
+}
+
 fn approx_char_em(c: char) -> f64 {
     match c {
         ' ' => 0.28,
@@ -2782,6 +4522,8 @@ fn approx_char_em(c: char) -> f64 {
         'M' | 'W' | '@' | '%' => 0.90,
         'J' => 0.36,
         'C' | 'D' | 'G' | 'H' | 'N' | 'O' | 'Q' | 'R' | 'U' => 0.74,
+        '¥' => 0.65,
+        '￥' => 1.0,
         c if c.is_ascii_uppercase() => 0.67,
         c if c.is_ascii_digit() => 0.56,
         c if u32::from(c) >= 0x2E80 => 1.0,
@@ -2789,9 +4531,35 @@ fn approx_char_em(c: char) -> f64 {
     }
 }
 
+fn measure_text_em(raw: &[u8], decoded: &str, font: Option<&FontInfo>) -> (f64, bool) {
+    if let Some(info) = font {
+        return info.measure_raw_em(raw, decoded);
+    }
+    (decoded.chars().map(approx_char_em).sum(), false)
+}
+
+fn advance_tm_horizontal(delta_em: f64, gs: &GraphicsState, tm: &mut [f64; 6]) {
+    let fs = if gs.font_size.abs() > 1e-6 {
+        gs.font_size.abs()
+    } else {
+        10.0
+    };
+    let h_scale = if gs.horiz_scale.abs() > 1e-6 {
+        gs.horiz_scale.abs() / 100.0
+    } else {
+        1.0
+    };
+    let local_w = delta_em * fs * h_scale;
+    tm[4] += local_w * tm[0];
+    tm[5] += local_w * tm[1];
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_text_run(
     text: &str,
+    raw_em: f64,
     kern_em: f64,
+    used_real_widths: bool,
     gs: &GraphicsState,
     has_bt_pos: bool,
     tm: &mut [f64; 6],
@@ -2806,7 +4574,14 @@ fn record_text_run(
         return;
     }
 
-    let trm_start = mat_mul(*tm, gs.ctm);
+    let rot_m = page_rotate_matrix(ctx.page_rotate);
+    let trm_start_raw = mat_mul(*tm, gs.ctm);
+    let trm_start = if ctx.page_rotate != 0 {
+        mat_mul(trm_start_raw, rot_m)
+    } else {
+        trm_start_raw
+    };
+
     let fs = if gs.font_size.abs() > 1e-6 {
         gs.font_size.abs()
     } else {
@@ -2818,18 +4593,25 @@ fn record_text_run(
         1.0
     };
 
-    let mut local_w = kern_em * fs;
-    for ch in text.chars() {
-        local_w += approx_char_em(ch) * fs + gs.char_space;
-        if ch == ' ' {
-            local_w += gs.word_space;
-        }
-    }
-    local_w *= h_scale;
+    let char_count = text.chars().count() as f64;
+    let space_count = text.chars().filter(|&c| c == ' ').count() as f64;
+    let local_w =
+        ((raw_em + kern_em) * fs + char_count * gs.char_space + space_count * gs.word_space)
+            * h_scale;
 
     tm[4] += local_w * tm[0];
     tm[5] += local_w * tm[1];
-    let trm_end = mat_mul(*tm, gs.ctm);
+    let trm_end_raw = mat_mul(*tm, gs.ctm);
+    let trm_end = if ctx.page_rotate != 0 {
+        mat_mul(trm_end_raw, rot_m)
+    } else {
+        trm_end_raw
+    };
+
+    // Filter out diagonal/vertical watermarks & 90-degree rotated margin stamps (>~17 degrees)
+    if trm_start[1].abs() > trm_start[0].abs() * 0.30 {
+        return;
+    }
 
     let x = trm_start[4];
     let y = trm_start[5];
@@ -2851,39 +4633,417 @@ fn record_text_run(
         y,
         end_x: end_x.max(x),
         font_size: page_font_size,
+        used_real_widths,
         seq,
         text: text.to_string(),
     });
 }
 
-fn cluster_positioned_spans(mut spans: Vec<PositionedSpan>) -> Vec<String> {
+#[derive(Clone, Debug)]
+struct LayoutCell {
+    x0: f64,
+    x1: f64,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct LayoutRow {
+    y: f64,
+    cells: Vec<LayoutCell>,
+}
+
+fn collapse_cjk_label_spaces(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for i in 0..chars.len() {
+        if chars[i] == ' ' {
+            let prev_cjk = i > 0 && is_cjk_ideograph(chars[i - 1]);
+            let next_cjk = i + 1 < chars.len() && is_cjk_ideograph(chars[i + 1]);
+            if prev_cjk && next_cjk {
+                continue;
+            }
+        }
+        out.push(chars[i]);
+    }
+    out
+}
+
+fn is_two_col_section_header(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches([':', '：']);
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "bill to"
+            | "billed to"
+            | "ship to"
+            | "sold to"
+            | "invoice to"
+            | "customer"
+            | "customer details"
+            | "from"
+            | "seller"
+            | "buyer"
+            | "vendor"
+            | "supplier"
+            | "billed from"
+    ) {
+        return true;
+    }
+    let zh = collapse_cjk_label_spaces(trimmed);
+    matches!(
+        zh.as_str(),
+        "购买方"
+            | "购买方信息"
+            | "购方"
+            | "购方信息"
+            | "销售方"
+            | "销售方信息"
+            | "销方"
+            | "销方信息"
+            | "备注"
+            | "密码区"
+    ) || zh.starts_with("购买方")
+        || zh.starts_with("销售方")
+}
+
+fn is_table_header_cell(text: &str) -> bool {
+    let t = text.trim().trim_end_matches([':', '：']);
+    let low = t.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "description"
+            | "item"
+            | "items"
+            | "product"
+            | "products"
+            | "service"
+            | "services"
+            | "plan"
+            | "subscription"
+    ) {
+        return true;
+    }
+    let zh = collapse_cjk_label_spaces(t);
+    matches!(
+        zh.as_str(),
+        "项目名称"
+            | "商品名称"
+            | "服务名称"
+            | "货物或应税劳务、服务名称"
+            | "货物或应税劳务"
+            | "项"
+            | "项目"
+            | "商品"
+    )
+}
+
+fn is_price_col_header_cell(text: &str) -> bool {
+    let t = text.trim().trim_end_matches([':', '：']);
+    let low = t.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "qty"
+            | "quantity"
+            | "unit price"
+            | "price"
+            | "amount"
+            | "total"
+            | "subtotal"
+            | "tax"
+            | "rate"
+    ) {
+        return true;
+    }
+    let zh = collapse_cjk_label_spaces(t);
+    matches!(
+        zh.as_str(),
+        "规格型号"
+            | "单位"
+            | "数量"
+            | "单价"
+            | "金额"
+            | "税率"
+            | "税率/征收率"
+            | "税额"
+            | "价格"
+    )
+}
+
+fn is_totals_footer_cell(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    let zh = collapse_cjk_label_spaces(text.trim());
+    low.starts_with("subtotal")
+        || low.starts_with("total")
+        || low.starts_with("amount paid")
+        || low.starts_with("amount due")
+        || low.starts_with("tax")
+        || low.starts_with("vat")
+        || zh.starts_with("合计")
+        || zh.starts_with("价税合计")
+        || zh.starts_with("总计")
+        || zh.starts_with("实付")
+}
+
+fn looks_like_scalar_value(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    if t.starts_with('$')
+        || t.starts_with('¥')
+        || t.starts_with('￥')
+        || t.starts_with('€')
+        || t.starts_with('£')
+        || low.starts_with("usd ")
+        || low.starts_with("cny ")
+        || low.starts_with("eur ")
+        || low.starts_with("gbp ")
+        || low.starts_with("us$")
+        || low.starts_with("hk$")
+    {
+        return true;
+    }
+    if t.bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'-' | b'/' | b'%' | b' '))
+    {
+        return true;
+    }
+    // Single-token invoice/order ID like `8F2A91B2-0014` or date like `October 5, 2026`
+    if !t.contains(' ')
+        && t.bytes().filter(u8::is_ascii_digit).count() >= 4
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return true;
+    }
+    let words: Vec<&str> = t.split_whitespace().collect();
+    words.len() == 3 && words[2].len() == 4 && words[2].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_scalar_kv_label(text: &str) -> bool {
+    let low = text
+        .trim()
+        .trim_end_matches([':', '：'])
+        .to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "invoice number"
+            | "invoice #"
+            | "receipt number"
+            | "order number"
+            | "date of issue"
+            | "issue date"
+            | "invoice date"
+            | "date due"
+            | "due date"
+            | "date paid"
+            | "payment date"
+            | "subtotal"
+            | "total"
+            | "tax"
+            | "vat"
+            | "amount paid"
+            | "amount due"
+            | "balance due"
+            | "total paid"
+    )
+}
+
+fn has_kv_colon(text: &str) -> bool {
+    text.contains('：') || text.contains(": ") || text.ends_with(':')
+}
+
+fn find_two_column_run(
+    rows: &[LayoutRow],
+    start: usize,
+) -> Option<(usize, Vec<String>, Vec<String>)> {
+    let first = &rows[start];
+    if first.cells.len() < 2 {
+        return None;
+    }
+
+    // Do not split a table header row (`Description | Qty | Unit price | Amount`)
+    if first.cells.len() >= 3
+        && first.cells.iter().any(|c| is_table_header_cell(&c.text))
+        && first
+            .cells
+            .iter()
+            .any(|c| is_price_col_header_cell(&c.text))
+    {
+        return None;
+    }
+    if first.cells.len() == 2
+        && is_table_header_cell(&first.cells[0].text)
+        && is_price_col_header_cell(&first.cells[1].text)
+    {
+        return None;
+    }
+
+    // Find page horizontal extent near this block to validate central gutter
+    let window_end = (start + 12).min(rows.len());
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for r in &rows[start..window_end] {
+        for c in &r.cells {
+            min_x = min_x.min(c.x0);
+            max_x = max_x.max(c.x1);
+        }
+    }
+    let page_w = (max_x - min_x).max(1.0);
+
+    // Pick widest inter-cell gap on `first` row inside central 20%..80% band
+    let mut best_gutter: Option<(f64, f64)> = None;
+    for pair in first.cells.windows(2) {
+        let gap = pair[1].x0 - pair[0].x1;
+        let gx = (pair[0].x1 + pair[1].x0) * 0.5;
+        let rel = (gx - min_x) / page_w;
+        if gap >= 14.0
+            && (0.20..=0.80).contains(&rel)
+            && best_gutter.is_none_or(|(best_gap, _)| gap > best_gap)
+        {
+            best_gutter = Some((gap, gx));
+        }
+    }
+    let (_, gutter_x) = best_gutter?;
+
+    // Extend contiguous rows respecting vertical proximity and clean gutter partition
+    let mut end = start + 1;
+    let mut prev_y = first.y;
+    while end < rows.len() && end - start < 14 {
+        let row = &rows[end];
+        if (prev_y - row.y).abs() > 42.0 {
+            break;
+        }
+        // Stop if a row starts a multi-column item table
+        if row.cells.len() >= 2
+            && row.cells.iter().any(|c| is_table_header_cell(&c.text))
+            && row.cells.iter().any(|c| is_price_col_header_cell(&c.text))
+        {
+            break;
+        }
+        // Every cell must lie cleanly to the left or right of `gutter_x`
+        let straddles = row
+            .cells
+            .iter()
+            .any(|c| c.x0 < gutter_x - 4.0 && c.x1 > gutter_x + 4.0);
+        if straddles {
+            break;
+        }
+        prev_y = row.y;
+        end += 1;
+    }
+
+    if end - start < 2 {
+        return None;
+    }
+
+    let mut left_lines = Vec::new();
+    let mut right_lines = Vec::new();
+    let mut both_kv_rows = 0usize;
+    for row in &rows[start..end] {
+        let left_parts: Vec<&str> = row
+            .cells
+            .iter()
+            .filter(|c| c.x1 <= gutter_x + 4.0)
+            .map(|c| c.text.as_str())
+            .collect();
+        let right_parts: Vec<&str> = row
+            .cells
+            .iter()
+            .filter(|c| c.x0 >= gutter_x - 4.0)
+            .map(|c| c.text.as_str())
+            .collect();
+        let left_str = left_parts.join(" ");
+        let right_str = right_parts.join(" ");
+        if !left_str.is_empty()
+            && !right_str.is_empty()
+            && has_kv_colon(&left_str)
+            && has_kv_colon(&right_str)
+        {
+            both_kv_rows += 1;
+        }
+        if !left_str.is_empty() {
+            left_lines.push(left_str);
+        }
+        if !right_str.is_empty() {
+            right_lines.push(right_str);
+        }
+    }
+
+    if left_lines.is_empty() || right_lines.is_empty() {
+        return None;
+    }
+
+    // Distinguish true 2-column blocks (Pattern B) from horizontal label-value lists (Pattern A)
+    let has_section_header = left_lines
+        .first()
+        .is_some_and(|s| is_two_col_section_header(s))
+        || right_lines
+            .first()
+            .is_some_and(|s| is_two_col_section_header(s));
+    let right_scalar_count = right_lines
+        .iter()
+        .filter(|s| looks_like_scalar_value(s))
+        .count();
+    let left_kv_label_count = left_lines.iter().filter(|s| is_scalar_kv_label(s)).count();
+
+    let is_pattern_b = both_kv_rows >= 1
+        || has_section_header
+        || (left_lines.len() >= 2
+            && right_lines.len() >= 2
+            && left_kv_label_count * 2 < left_lines.len()
+            && right_scalar_count * 2 < right_lines.len());
+
+    if is_pattern_b {
+        Some((end, left_lines, right_lines))
+    } else {
+        None
+    }
+}
+
+fn cluster_positioned_spans(mut spans: Vec<PositionedSpan>) -> (Vec<String>, Vec<String>) {
     if spans.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     spans.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.seq.cmp(&b.seq)));
 
-    let mut rows: Vec<Vec<PositionedSpan>> = Vec::new();
+    let mut raw_rows: Vec<Vec<PositionedSpan>> = Vec::new();
     let mut row_anchor_y: Vec<f64> = Vec::new();
+    let mut row_min_fs: Vec<f64> = Vec::new();
 
     for span in spans {
-        if let Some(&anchor) = row_anchor_y.last() {
-            if (anchor - span.y).abs() <= 2.0 {
-                if let Some(last_row) = rows.last_mut() {
+        if let (Some(&anchor), Some(&min_fs)) = (row_anchor_y.last(), row_min_fs.last()) {
+            let y_tol = (min_fs.min(span.font_size) * 0.35).clamp(1.5, 5.0);
+            if (anchor - span.y).abs() <= y_tol {
+                if let Some(last_row) = raw_rows.last_mut() {
                     last_row.push(span);
+                }
+                if let Some(fs_slot) = row_min_fs.last_mut() {
+                    if let Some(last_span) = raw_rows.last().and_then(|r| r.last()) {
+                        *fs_slot = fs_slot.min(last_span.font_size);
+                    }
                 }
                 continue;
             }
         }
         row_anchor_y.push(span.y);
-        rows.push(vec![span]);
+        row_min_fs.push(span.font_size);
+        raw_rows.push(vec![span]);
     }
 
-    let mut lines = Vec::with_capacity(rows.len());
-    for mut row in rows {
+    let mut rows: Vec<LayoutRow> = Vec::with_capacity(raw_rows.len());
+    let mut flat_lines: Vec<String> = Vec::with_capacity(raw_rows.len());
+
+    for (row_idx, mut row) in raw_rows.into_iter().enumerate() {
         row.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.seq.cmp(&b.seq)));
-        let mut line = String::new();
+        let mut cells: Vec<LayoutCell> = Vec::new();
+        let mut cur_text = String::new();
+        let mut cur_x0 = 0.0;
+        let mut cur_x1 = 0.0;
         let mut prev_end_x: Option<f64> = None;
         let mut prev_fs: f64 = 10.0;
+        let mut prev_real_w = false;
 
         for span in row {
             let trimmed = span.text.trim_matches('\0');
@@ -2892,22 +5052,212 @@ fn cluster_positioned_spans(mut spans: Vec<PositionedSpan>) -> Vec<String> {
             }
             if let Some(end_x) = prev_end_x {
                 let gap = span.x - end_x;
-                let threshold = prev_fs.max(span.font_size) * 0.16;
-                if gap > threshold && !line.ends_with(' ') && !trimmed.starts_with(' ') {
-                    line.push(' ');
+                let ref_fs = prev_fs.max(span.font_size).max(6.0);
+                let cell_break = gap > (ref_fs * 1.35).max(12.0);
+                if cell_break {
+                    let cell_str = cur_text.trim();
+                    if !cell_str.is_empty() {
+                        cells.push(LayoutCell {
+                            x0: cur_x0,
+                            x1: cur_x1,
+                            text: cell_str.to_string(),
+                        });
+                    }
+                    cur_text.clear();
+                    cur_x0 = span.x;
+                    cur_x1 = span.end_x;
+                    cur_text.push_str(trimmed);
+                } else {
+                    let both_cjk = cur_text.chars().next_back().is_some_and(is_cjk_ideograph)
+                        && trimmed.chars().next().is_some_and(is_cjk_ideograph);
+                    let space_mult = if both_cjk {
+                        0.65
+                    } else if prev_real_w && span.used_real_widths {
+                        0.22
+                    } else {
+                        0.16
+                    };
+                    if gap > ref_fs * space_mult
+                        && !cur_text.ends_with(' ')
+                        && !trimmed.starts_with(' ')
+                    {
+                        cur_text.push(' ');
+                    }
+                    cur_text.push_str(trimmed);
+                    cur_x1 = cur_x1.max(span.end_x);
                 }
+            } else {
+                cur_x0 = span.x;
+                cur_x1 = span.end_x;
+                cur_text.push_str(trimmed);
             }
-            line.push_str(trimmed);
             prev_end_x = Some(span.end_x);
             prev_fs = span.font_size;
+            prev_real_w = span.used_real_widths;
         }
 
-        let trimmed_line = line.trim();
-        if !trimmed_line.is_empty() {
-            lines.push(trimmed_line.to_string());
+        let cell_str = cur_text.trim();
+        if !cell_str.is_empty() {
+            cells.push(LayoutCell {
+                x0: cur_x0,
+                x1: cur_x1,
+                text: cell_str.to_string(),
+            });
+        }
+        if !cells.is_empty() {
+            let flat: String = cells
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            flat_lines.push(flat);
+            rows.push(LayoutRow {
+                y: row_anchor_y[row_idx],
+                cells,
+            });
         }
     }
-    lines
+
+    // Build layout-aware lines: vertical 2-col block separation + ` | ` table rows
+    let mut layout_lines = Vec::with_capacity(rows.len());
+    let mut i = 0usize;
+    let mut in_two_col_table = false;
+    while i < rows.len() {
+        if let Some((next_i, left_lines, right_lines)) = find_two_column_run(&rows, i) {
+            in_two_col_table = false;
+            layout_lines.extend(left_lines);
+            layout_lines.extend(right_lines);
+            i = next_i;
+            continue;
+        }
+        let row = &rows[i];
+        if row.cells.len() >= 3 {
+            in_two_col_table = false;
+            let joined = row
+                .cells
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            layout_lines.push(joined);
+        } else if row.cells.len() == 2 {
+            let is_hdr = is_table_header_cell(&row.cells[0].text)
+                && is_price_col_header_cell(&row.cells[1].text);
+            if is_hdr {
+                in_two_col_table = true;
+                layout_lines.push(format!("{} | {}", row.cells[0].text, row.cells[1].text));
+            } else if in_two_col_table {
+                if is_totals_footer_cell(&row.cells[0].text) {
+                    in_two_col_table = false;
+                    layout_lines.push(format!("{} {}", row.cells[0].text, row.cells[1].text));
+                } else {
+                    layout_lines.push(format!("{} | {}", row.cells[0].text, row.cells[1].text));
+                }
+            } else {
+                layout_lines.push(format!("{} {}", row.cells[0].text, row.cells[1].text));
+            }
+        } else if let Some(only) = row.cells.first() {
+            layout_lines.push(only.text.clone());
+        }
+        i += 1;
+    }
+
+    (flat_lines, layout_lines)
+}
+
+fn is_page_number_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("page ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 3
+            && parts[1] == "of"
+            && parts[0].bytes().all(|b| b.is_ascii_digit())
+            && parts[2].bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        if parts.len() == 1 && parts[0].bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if trimmed.contains("第") && trimmed.contains("页") && trimmed.chars().count() <= 16 {
+        let stripped: String = trimmed
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace() && !c.is_ascii_digit() && !matches!(c, '第' | '页' | '共' | '/')
+            })
+            .collect();
+        if stripped.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_margin_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_digits = false;
+    for ch in line.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+            }
+        } else {
+            in_digits = false;
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn strip_repeated_multipage_headers_footers(pages: &mut [ExtractedPage]) {
+    let mut top_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bot_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for page in pages.iter() {
+        let mut seen_top = BTreeSet::new();
+        for line in page.layout_lines.iter().take(2) {
+            let key = normalize_margin_line(line);
+            if seen_top.insert(key.clone()) {
+                *top_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let mut seen_bot = BTreeSet::new();
+        for line in page.layout_lines.iter().rev().take(2) {
+            let key = normalize_margin_line(line);
+            if seen_bot.insert(key.clone()) {
+                *bot_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut kept_once: BTreeSet<String> = BTreeSet::new();
+    for (page_idx, page) in pages.iter_mut().enumerate() {
+        let len = page.layout_lines.len();
+        let mut filtered = Vec::with_capacity(len);
+        for (idx, line) in page.layout_lines.iter().enumerate() {
+            if is_page_number_line(line) {
+                continue;
+            }
+            let in_top = idx < 2;
+            let in_bot = len >= 2 && idx >= len - 2;
+            if in_top || in_bot {
+                let key = normalize_margin_line(line);
+                let is_repeated = (in_top && top_counts.get(&key).copied().unwrap_or(0) >= 2)
+                    || (in_bot && bot_counts.get(&key).copied().unwrap_or(0) >= 2);
+                if is_repeated {
+                    if page_idx == 0 && kept_once.insert(key) {
+                        filtered.push(line.clone());
+                    }
+                    continue;
+                }
+            }
+            filtered.push(line.clone());
+        }
+        page.layout_lines = filtered;
+    }
 }
 
 fn tokenize_content_stream(stream: &[u8]) -> Vec<Token> {
@@ -3906,5 +6256,720 @@ endbfchar"#;
         let res = extract(&pdf);
         assert_eq!(res.status, "unsupported");
         assert_eq!(res.reason, Some("encrypted_pdf"));
+    }
+
+    fn hex_str(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2 + 2);
+        s.push('<');
+        for b in bytes {
+            s.push_str(&format!("{b:02X}"));
+        }
+        s.push('>');
+        s
+    }
+
+    fn utf16be_raw_hex(text: &str) -> String {
+        let mut s = String::from("<");
+        for u in text.encode_utf16() {
+            s.push_str(&format!("{u:04X}"));
+        }
+        s.push('>');
+        s
+    }
+
+    fn aes_cbc_encrypt_pkcs7(key: &[u8], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        let rk = aes_key_expand(key);
+        let pad_len = 16 - (plain.len() % 16);
+        let mut padded = plain.to_vec();
+        padded.resize(plain.len() + pad_len, pad_len as u8);
+        let mut out = iv.to_vec();
+        let mut prev = *iv;
+        for chunk in padded.chunks_exact(16) {
+            let mut blk = [0u8; 16];
+            for ((dst, &c), &p) in blk.iter_mut().zip(chunk.iter()).zip(prev.iter()) {
+                *dst = c ^ p;
+            }
+            let ct = aes_encrypt_block(&rk, &blk);
+            out.extend_from_slice(&ct);
+            prev = ct;
+        }
+        out
+    }
+
+    fn aes_256_cbc_encrypt_nopad(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        let rk = aes_key_expand(key);
+        let mut out = Vec::with_capacity(plain.len());
+        let mut prev = *iv;
+        for chunk in plain.chunks_exact(16) {
+            let mut blk = [0u8; 16];
+            for ((dst, &c), &p) in blk.iter_mut().zip(chunk.iter()).zip(prev.iter()) {
+                *dst = c ^ p;
+            }
+            let ct = aes_encrypt_block(&rk, &blk);
+            out.extend_from_slice(&ct);
+            prev = ct;
+        }
+        out
+    }
+
+    fn build_standard_r3_r4_encrypted_pdf(
+        user_pwd: &[u8],
+        use_aes: bool,
+        content: &[u8],
+    ) -> Vec<u8> {
+        let id0 = b"0123456789ABCDEF";
+        let o_bytes = [0x42u8; 32];
+        let p_i32: i32 = -4;
+
+        let mut padded_pwd = [0u8; 32];
+        let take = user_pwd.len().min(32);
+        padded_pwd[..take].copy_from_slice(&user_pwd[..take]);
+        padded_pwd[take..].copy_from_slice(&PDF_PADDING[..32 - take]);
+
+        let mut seed = Vec::new();
+        seed.extend_from_slice(&padded_pwd);
+        seed.extend_from_slice(&o_bytes);
+        seed.extend_from_slice(&p_i32.to_le_bytes());
+        seed.extend_from_slice(id0);
+        let mut digest = md5_digest(&seed);
+        for _ in 0..50 {
+            digest = md5_digest(&digest[..16]);
+        }
+        let file_key = digest;
+
+        let mut h_in = Vec::new();
+        h_in.extend_from_slice(&PDF_PADDING);
+        h_in.extend_from_slice(id0);
+        let h = md5_digest(&h_in);
+        let mut u_val = rc4_apply(&file_key, &h);
+        for round in 1u8..=19 {
+            let rk: Vec<u8> = file_key.iter().map(|&b| b ^ round).collect();
+            u_val = rc4_apply(&rk, &u_val);
+        }
+        u_val.resize(32, 0);
+
+        // Encrypt stream obj 4 gen 0
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(content, 6);
+        let mut obj_seed = Vec::new();
+        obj_seed.extend_from_slice(&file_key);
+        obj_seed.extend_from_slice(&4u32.to_le_bytes()[..3]);
+        obj_seed.extend_from_slice(&0u16.to_le_bytes());
+        if use_aes {
+            obj_seed.extend_from_slice(b"sAlT");
+        }
+        let obj_key = md5_digest(&obj_seed);
+        let enc_stream = if use_aes {
+            let iv = [0x11u8; 16];
+            aes_cbc_encrypt_pkcs7(&obj_key, &iv, &compressed)
+        } else {
+            rc4_apply(&obj_key, &compressed)
+        };
+
+        let enc_dict = if use_aes {
+            format!(
+                "<< /Filter /Standard /V 4 /R 4 /Length 128 /P {p_i32} /O {} /U {} /CF << /StdCF << /CFM /AESV2 /Length 16 >> >> /StmF /StdCF /StrF /StdCF >>",
+                hex_str(&o_bytes),
+                hex_str(&u_val),
+            )
+        } else {
+            format!(
+                "<< /Filter /Standard /V 2 /R 3 /Length 128 /P {p_i32} /O {} /U {} >>",
+                hex_str(&o_bytes),
+                hex_str(&u_val),
+            )
+        };
+
+        let trailer = format!(
+            "trailer\n<< /Root 1 0 R /Encrypt 5 0 R /ID [{} {}] >>\n",
+            hex_str(id0),
+            hex_str(id0)
+        );
+        build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+                ),
+                (4, stream_obj("/Filter /FlateDecode", &enc_stream)),
+                (5, enc_dict.into_bytes()),
+            ],
+            &trailer,
+        )
+    }
+
+    fn build_standard_r6_encrypted_pdf(user_pwd: &[u8], content: &[u8]) -> Vec<u8> {
+        let file_key = [0x5Au8; 32];
+        let val_salt = [0x10u8; 8];
+        let key_salt = [0x20u8; 8];
+        let u_hash = pdf_alg_2b(user_pwd, &val_salt, b"");
+        let inter_key = pdf_alg_2b(user_pwd, &key_salt, b"");
+        let ue = aes_256_cbc_encrypt_nopad(&inter_key, &[0u8; 16], &file_key);
+        let mut u_bytes = Vec::with_capacity(48);
+        u_bytes.extend_from_slice(&u_hash);
+        u_bytes.extend_from_slice(&val_salt);
+        u_bytes.extend_from_slice(&key_salt);
+
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(content, 6);
+        let iv = [0x33u8; 16];
+        let enc_stream = aes_cbc_encrypt_pkcs7(&file_key, &iv, &compressed);
+
+        let enc_dict = format!(
+            "<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /O {} /U {} /UE {} /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF >>",
+            hex_str(&[0x77u8; 48]),
+            hex_str(&u_bytes),
+            hex_str(&ue),
+        );
+        let trailer = "trailer\n<< /Root 1 0 R /Encrypt 5 0 R >>\n";
+        build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+                ),
+                (4, stream_obj("/Filter /FlateDecode", &enc_stream)),
+                (5, enc_dict.into_bytes()),
+            ],
+            trailer,
+        )
+    }
+
+    #[test]
+    fn crypto_primitives_match_rfc1321_and_fips197_vectors() {
+        assert_eq!(
+            hex_str(&md5_digest(b"")),
+            "<D41D8CD98F00B204E9800998ECF8427E>"
+        );
+        assert_eq!(
+            hex_str(&md5_digest(b"abc")),
+            "<900150983CD24FB0D6963F7D28E17F72>"
+        );
+
+        // FIPS-197 Appendix C.1 AES-128
+        let key128 = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let pt = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let rk128 = aes_key_expand(&key128);
+        let ct128 = aes_encrypt_block(&rk128, &pt);
+        assert_eq!(hex_str(&ct128), "<69C4E0D86A7B0430D8CDB78070B4C55A>");
+        assert_eq!(aes_decrypt_block(&rk128, &ct128), pt);
+
+        // FIPS-197 Appendix C.3 AES-256
+        let key256 = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        let rk256 = aes_key_expand(&key256);
+        let ct256 = aes_encrypt_block(&rk256, &pt);
+        assert_eq!(hex_str(&ct256), "<8EA2B7CA516745BFEAFC49904B496089>");
+        assert_eq!(aes_decrypt_block(&rk256, &ct256), pt);
+    }
+
+    #[test]
+    fn decrypts_empty_password_rc4_aes128_aes256_and_refuses_user_password() {
+        let content = b"BT /F1 11 Tf 50 700 Td (Amount paid USD 64.00) Tj ET\n";
+
+        for pdf in [
+            build_standard_r3_r4_encrypted_pdf(b"", false, content),
+            build_standard_r3_r4_encrypted_pdf(b"", true, content),
+            build_standard_r6_encrypted_pdf(b"", content),
+        ] {
+            let (pages, meta) = extract_pages_with_meta(&pdf).expect("empty password decrypt");
+            assert!(meta.decrypted_empty_password);
+            assert_eq!(pages, vec![(1, vec!["Amount paid USD 64.00".to_string()])]);
+            let res = extract(&pdf);
+            assert_eq!(res.status, "matched");
+            assert_eq!(
+                res.candidates[res.adopt_amount_idx.unwrap()].value["amount_text"],
+                "64.00"
+            );
+        }
+
+        // Real user-password PDFs MUST be honestly rejected as encrypted_pdf
+        for locked in [
+            build_standard_r3_r4_encrypted_pdf(b"secret123", false, content),
+            build_standard_r3_r4_encrypted_pdf(b"secret123", true, content),
+            build_standard_r6_encrypted_pdf(b"secret123", content),
+        ] {
+            assert_eq!(
+                extract_pages_with_meta(&locked).unwrap_err(),
+                "encrypted_pdf"
+            );
+            let res = extract(&locked);
+            assert_eq!(res.status, "unsupported");
+            assert_eq!(res.reason, Some("encrypted_pdf"));
+        }
+    }
+
+    #[test]
+    fn separates_two_column_chinese_fapiao_and_decodes_unigb_utf16_and_gbk() {
+        // 1. 数电票 with /Encoding /UniGB-UTF16-H (no /ToUnicode!), 2-col 购买方 vs 销售方, and multi-col item table
+        let stream = format!(
+            "BT /F1 10 Tf\n\
+             1 0 0 1 50 750 Tm {} Tj\n\
+             1 0 0 1 320 750 Tm {} Tj\n\
+             1 0 0 1 50 735 Tm {} Tj\n\
+             1 0 0 1 320 735 Tm {} Tj\n\
+             1 0 0 1 50 680 Tm {} Tj\n\
+             1 0 0 1 280 680 Tm {} Tj\n\
+             1 0 0 1 360 680 Tm {} Tj\n\
+             1 0 0 1 440 680 Tm {} Tj\n\
+             1 0 0 1 50 660 Tm {} Tj\n\
+             1 0 0 1 280 660 Tm {} Tj\n\
+             1 0 0 1 360 660 Tm {} Tj\n\
+             1 0 0 1 440 660 Tm {} Tj\n\
+             1 0 0 1 50 610 Tm [{} -300 {} -300 {} -300 {}] TJ\n\
+             1 0 0 1 380 610 Tm {} Tj\n\
+             ET\n",
+            utf16be_raw_hex("购买方信息"),
+            utf16be_raw_hex("销售方信息"),
+            utf16be_raw_hex("名称：张三"),
+            utf16be_raw_hex("名称：星澜算力科技有限公司"),
+            utf16be_raw_hex("项目名称"),
+            utf16be_raw_hex("数量"),
+            utf16be_raw_hex("单价"),
+            utf16be_raw_hex("金额"),
+            utf16be_raw_hex("*信息技术服务*星澜云年卡"),
+            utf16be_raw_hex("1"),
+            utf16be_raw_hex("92.45"),
+            utf16be_raw_hex("92.45"),
+            utf16be_raw_hex("价"),
+            utf16be_raw_hex("税"),
+            utf16be_raw_hex("合"),
+            utf16be_raw_hex("计"),
+            utf16be_raw_hex("（小写）¥98.00"),
+        );
+
+        let pdf = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                        .to_vec(),
+                ),
+                (4, stream_obj("", stream.as_bytes())),
+                (
+                    5,
+                    b"<< /Type /Font /Subtype /Type0 /Encoding /UniGB-UTF16-H >>".to_vec(),
+                ),
+            ],
+            "",
+        );
+
+        let (pages, meta) = extract_pages_with_meta(&pdf).expect("unigb fapiao");
+        assert_eq!(meta.unmapped_glyph_runs, 0);
+        let lines = &pages[0].1;
+        // Left block emitted before right block — never glued as `名称：张三 名称：星澜算力科技有限公司`
+        let pos_buyer = lines.iter().position(|l| l == "购买方信息").unwrap();
+        let pos_buyer_name = lines.iter().position(|l| l == "名称：张三").unwrap();
+        let pos_seller = lines.iter().position(|l| l == "销售方信息").unwrap();
+        let pos_seller_name = lines
+            .iter()
+            .position(|l| l == "名称：星澜算力科技有限公司")
+            .unwrap();
+        assert!(
+            pos_buyer < pos_buyer_name
+                && pos_buyer_name < pos_seller
+                && pos_seller < pos_seller_name
+        );
+        assert!(lines.iter().any(|l| l == "项目名称 | 数量 | 单价 | 金额"));
+        assert!(lines
+            .iter()
+            .any(|l| l == "*信息技术服务*星澜云年卡 | 1 | 92.45 | 92.45"));
+        // CJK kerning -300 kept `价税合计` intact without spurious spaces
+        assert!(lines.iter().any(|l| l == "价税合计 （小写）¥98.00"));
+
+        // 2. Classic /GBK-EUC-H font without /ToUnicode
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode("开票日期：2026年03月15日");
+        let gbk_stream = format!("BT /F1 10 Tf 50 700 Td {} Tj ET\n", hex_str(&gbk_bytes));
+        let pdf_gbk = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                        .to_vec(),
+                ),
+                (4, stream_obj("", gbk_stream.as_bytes())),
+                (
+                    5,
+                    b"<< /Type /Font /Subtype /Type0 /Encoding /GBK-EUC-H >>".to_vec(),
+                ),
+            ],
+            "",
+        );
+        let pages_gbk = extract_pages_for_redaction(&pdf_gbk).expect("gbk fapiao");
+        assert_eq!(
+            pages_gbk,
+            vec![(1, vec!["开票日期：2026年03月15日".to_string()])]
+        );
+    }
+
+    #[test]
+    fn separates_two_column_unseen_saas_invoice_with_indirect_length_tj_and_watermark() {
+        let content = b"BT /F1 36 Tf 0.707 0.707 -0.707 0.707 150 350 Tm (WATERMARK) Tj ET\n\
+BT /F1 10 Tf\n\
+1 0 0 1 40 740 Tm (Unseen Labs Inc.) Tj\n\
+1 0 0 1 320 740 Tm (Bill to) Tj\n\
+1 0 0 1 40 726 Tm (548 Market Street) Tj\n\
+1 0 0 1 320 726 Tm (Alice Chen) Tj\n\
+1 0 0 1 40 712 Tm (San Francisco, CA 94104) Tj\n\
+1 0 0 1 320 712 Tm (alice@example.com) Tj\n\
+1 0 0 1 40 650 Tm [(Description) -18000 (Qty) -4000 (Unit price) -4000 (Amount)] TJ\n\
+1 0 0 1 40 634 Tm [(Pro Workspace Plan) -14000 (1) -4000 ($20.00) -4000 ($20.00)] TJ\n\
+1 0 0 1 360 590 Tm (Amount paid) Tj 1 0 0 1 480 590 Tm ($20.00) Tj\n\
+1 0 0 1 360 576 Tm (Amount due) Tj 1 0 0 1 480 576 Tm ($0.00) Tj\n\
+ET\n";
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(content, 6);
+        let mut s4 = b"<< /Filter /FlateDecode /Length 7 0 R >>\nstream\n".to_vec();
+        s4.extend_from_slice(&compressed);
+        s4.extend_from_slice(b"\nendstream");
+
+        let pdf = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                        .to_vec(),
+                ),
+                (4, s4),
+                (
+                    5,
+                    b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 122 /Widths [278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500] >>"
+                        .to_vec(),
+                ),
+                (7, format!("{}", compressed.len()).into_bytes()),
+            ],
+            "",
+        );
+
+        let (pages, _) = extract_pages_with_meta(&pdf).expect("saas 2col");
+        let lines = &pages[0].1;
+        assert!(!lines.iter().any(|l| l.contains("WATERMARK")));
+        // Left sender block cleanly separated from right Bill to block
+        let i_vendor = lines.iter().position(|l| l == "Unseen Labs Inc.").unwrap();
+        let i_bill_to = lines.iter().position(|l| l == "Bill to").unwrap();
+        let i_email = lines.iter().position(|l| l == "alice@example.com").unwrap();
+        assert!(i_vendor < i_bill_to && i_bill_to < i_email);
+        assert!(lines
+            .iter()
+            .any(|l| l == "Description | Qty | Unit price | Amount"));
+        assert!(lines
+            .iter()
+            .any(|l| l == "Pro Workspace Plan | 1 | $20.00 | $20.00"));
+        assert!(lines.iter().any(|l| l == "Amount paid $20.00"));
+        assert!(lines.iter().any(|l| l == "Amount due $0.00"));
+    }
+
+    fn lzw_encode_msb(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut bit_buf: u64 = 0;
+        let mut bit_count: u32 = 0;
+        let push_code = |code: u16, bits: u32, out: &mut Vec<u8>, buf: &mut u64, cnt: &mut u32| {
+            *buf = (*buf << bits) | u64::from(code);
+            *cnt += bits;
+            while *cnt >= 8 {
+                *cnt -= 8;
+                out.push(((*buf >> *cnt) & 0xff) as u8);
+            }
+        };
+        let mut dict: BTreeMap<Vec<u8>, u16> = BTreeMap::new();
+        for b in 0u8..=255 {
+            dict.insert(vec![b], u16::from(b));
+        }
+        let mut next_code: u16 = 258;
+        let mut code_size: u32 = 9;
+        push_code(256, code_size, &mut out, &mut bit_buf, &mut bit_count);
+
+        let mut cur = Vec::new();
+        for &b in data {
+            let mut cand = cur.clone();
+            cand.push(b);
+            if dict.contains_key(&cand) {
+                cur = cand;
+            } else {
+                let code = dict[&cur];
+                push_code(code, code_size, &mut out, &mut bit_buf, &mut bit_count);
+                if next_code < 4096 {
+                    dict.insert(cand, next_code);
+                    next_code += 1;
+                    if code_size < 12 && usize::from(next_code) == (1usize << code_size) {
+                        code_size += 1;
+                    }
+                }
+                cur = vec![b];
+            }
+        }
+        if !cur.is_empty() {
+            push_code(
+                dict[&cur],
+                code_size,
+                &mut out,
+                &mut bit_buf,
+                &mut bit_count,
+            );
+        }
+        push_code(257, code_size, &mut out, &mut bit_buf, &mut bit_count);
+        if bit_count > 0 {
+            out.push(((bit_buf << (8 - bit_count)) & 0xff) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_lzw_bad_adler_flate_agl_variants_surrogate_cmap_and_incremental_root() {
+        // 1. LZWDecode + BOM prefix + stream\r
+        let lzw_payload = b"BT (Amount paid USD 33.50) Tj ET\n";
+        let lzw_bytes = lzw_encode_msb(lzw_payload);
+        let mut bom_lzw_pdf = b"\xEF\xBB\xBF%PDF-1.4\n".to_vec();
+        bom_lzw_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        bom_lzw_pdf
+            .extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        bom_lzw_pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
+        );
+        bom_lzw_pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Filter /LZWDecode /Length {} >>\nstream\r",
+                lzw_bytes.len()
+            )
+            .as_bytes(),
+        );
+        bom_lzw_pdf.extend_from_slice(&lzw_bytes);
+        bom_lzw_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let res = extract(&bom_lzw_pdf);
+        assert_eq!(res.status, "matched");
+        assert_eq!(
+            res.candidates[res.adopt_amount_idx.unwrap()].value["amount_text"],
+            "33.50"
+        );
+
+        // 2. Zlib stream with corrupted Adler-32 trailer still inflates via raw-deflate fallback
+        let flate_payload = b"BT (Amount paid USD 19.25) Tj ET\n";
+        let mut bad_adler = miniz_oxide::deflate::compress_to_vec_zlib(flate_payload, 6);
+        let last = bad_adler.len() - 1;
+        bad_adler[last] ^= 0xFF;
+        let pdf_bad_adler = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+                ),
+                (4, stream_obj("/Filter /FlateDecode", &bad_adler)),
+            ],
+            "",
+        );
+        let pages_adler = extract_pages_for_redaction(&pdf_bad_adler).expect("bad adler fallback");
+        assert_eq!(
+            pages_adler,
+            vec![(1, vec!["Amount paid USD 19.25".to_string()])]
+        );
+
+        // 3. AGL .variant suffix (`zero.tnum`) + multi-unit `uni` + surrogate `beginbfrange`
+        assert_eq!(glyph_name_to_str("zero.tnum").as_deref(), Some("0"));
+        assert_eq!(glyph_name_to_str("dollar.osf").as_deref(), Some("$"));
+        assert_eq!(glyph_name_to_str("uni4EF77A0E").as_deref(), Some("价税"));
+        let surr_cmap = parse_cmap(
+            b"begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0001> <0003> <D83DDE00>\nendbfrange\n",
+        );
+        assert_eq!(surr_cmap.lookup_2(0x0001).as_deref(), Some("\u{1F600}"));
+        assert_eq!(surr_cmap.lookup_2(0x0003).as_deref(), Some("\u{1F602}"));
+
+        // 4. Incremental update pointing trailer /Root to newer Catalog (higher obj num)
+        let pdf_inc = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+                ),
+                (4, stream_obj("", b"BT (Old Page) Tj ET")),
+                (10, b"<< /Type /Catalog /Pages 11 0 R >>".to_vec()),
+                (11, b"<< /Type /Pages /Kids [12 0 R] /Count 1 >>".to_vec()),
+                (
+                    12,
+                    b"<< /Type /Page /Parent 11 0 R /Contents 13 0 R >>".to_vec(),
+                ),
+                (13, stream_obj("", b"BT (Updated Page) Tj ET")),
+            ],
+            "trailer\n<< /Root 10 0 R >>\n",
+        );
+        let pages_inc = extract_pages_for_redaction(&pdf_inc).expect("incremental root");
+        assert_eq!(pages_inc, vec![(1, vec!["Updated Page".to_string()])]);
+    }
+
+    #[test]
+    fn reports_scanned_pdf_and_unmapped_identity_h_honestly_and_strips_multipage_footers() {
+        // 1. Scanned image-only PDF
+        let scanned_pdf = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
+                        .to_vec(),
+                ),
+                (4, stream_obj("", b"q 595 0 0 842 0 0 cm /Im0 Do Q")),
+                (
+                    5,
+                    stream_obj("/Type /XObject /Subtype /Image /Width 1 /Height 1", b"\xff"),
+                ),
+            ],
+            "",
+        );
+        let (pages_sc, meta_sc) = extract_pages_with_meta(&scanned_pdf).expect("scanned pdf");
+        assert!(pages_sc[0].1.is_empty());
+        assert!(meta_sc.has_image_xobjects);
+        assert_eq!(meta_sc.extracted_chars, 0);
+        assert_eq!(meta_sc.diagnostic_reason, Some("scanned_pdf_no_text"));
+
+        // 2. Unmapped /Identity-H font without /ToUnicode emits NO Win-1252 mojibake
+        let unmapped_pdf = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                        .to_vec(),
+                ),
+                (4, stream_obj("", b"BT /F1 10 Tf 50 700 Td <01A203B405C6> Tj ET")),
+                (
+                    5,
+                    b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>".to_vec(),
+                ),
+            ],
+            "",
+        );
+        let (pages_un, meta_un) = extract_pages_with_meta(&unmapped_pdf).expect("unmapped font");
+        assert!(pages_un[0].1.is_empty());
+        assert_eq!(meta_un.extracted_chars, 0);
+        assert!(meta_un.unmapped_glyph_runs >= 3);
+        assert_eq!(meta_un.diagnostic_reason, Some("unmapped_font_encoding"));
+
+        // 3. Multi-page repeated header/footer stripped + non-fatal corrupt Form XObject skipped
+        let mp_pdf = build_pdf_from_objects(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Bad 9 0 R >> >> /Contents 4 0 R >>"
+                        .to_vec(),
+                ),
+                (
+                    4,
+                    stream_obj(
+                        "",
+                        b"/Bad Do\nBT /F1 10 Tf 1 0 0 1 40 780 Tm (Cloud Billing Statement) Tj 1 0 0 1 40 700 Tm (Invoice Total $124.50) Tj 1 0 0 1 40 40 Tm (Page 1 of 2) Tj ET",
+                    ),
+                ),
+                (6, b"<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>".to_vec()),
+                (
+                    7,
+                    stream_obj(
+                        "",
+                        b"BT /F1 10 Tf 1 0 0 1 40 780 Tm (Cloud Billing Statement) Tj 1 0 0 1 40 700 Tm (Total for Compute $80.00) Tj 1 0 0 1 40 40 Tm (Page 2 of 2) Tj ET",
+                    ),
+                ),
+                (
+                    9,
+                    stream_obj(
+                        "/Type /XObject /Subtype /Form /Filter /FlateDecode",
+                        b"NOT_VALID_ZLIB_BYTES",
+                    ),
+                ),
+            ],
+            "",
+        );
+        let (pages_mp, meta_mp) = extract_pages_with_meta(&mp_pdf).expect("multipage");
+        assert_eq!(meta_mp.skipped_bad_xobjects, 1);
+        assert_eq!(
+            pages_mp[0].1,
+            vec![
+                "Cloud Billing Statement".to_string(),
+                "Invoice Total $124.50".to_string()
+            ]
+        );
+        assert_eq!(pages_mp[1].1, vec!["Total for Compute $80.00".to_string()]);
+    }
+
+    #[test]
+    fn blocks_objstm_duplicate_offset_zip_bomb_and_bounds_xobject_dag() {
+        // 1. ObjStm with duplicate 0-offsets must fail boundedly without OOM
+        let mut header = String::new();
+        for i in 100u32..1500 {
+            header.push_str(&format!("{i} 0 "));
+        }
+        let first = header.len();
+        let mut raw_objstm = header.into_bytes();
+        raw_objstm.extend_from_slice(&vec![b'A'; 4096]);
+        let comp = miniz_oxide::deflate::compress_to_vec_zlib(&raw_objstm, 6);
+        let bomb_pdf = build_pdf_from_objects(
+            &[(
+                10,
+                stream_obj(
+                    &format!("/Type /ObjStm /N 1400 /First {first} /Filter /FlateDecode"),
+                    &comp,
+                ),
+            )],
+            "",
+        );
+        assert_eq!(
+            extract_pages_with_meta(&bomb_pdf).unwrap_err(),
+            "malformed_objstm"
+        );
+
+        // 2. 7-level Form XObject DAG (4^7 = 16,384 leaves) must stop at MAX_XOBJECT_INVOCATIONS
+        let mut objs = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F0 10 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj("", b"/F0 Do")),
+        ];
+        for lvl in 0u32..6 {
+            let cur_id = 10 + lvl;
+            let nxt_id = 11 + lvl;
+            let body = format!("/F{nxt_id} Do /F{nxt_id} Do /F{nxt_id} Do /F{nxt_id} Do");
+            objs.push((
+                cur_id,
+                stream_obj(
+                    &format!("/Type /XObject /Subtype /Form /Resources << /XObject << /F{nxt_id} {nxt_id} 0 R >> >>"),
+                    body.as_bytes(),
+                ),
+            ));
+        }
+        objs.push((
+            16,
+            stream_obj(
+                "/Type /XObject /Subtype /Form",
+                b"BT /F1 10 Tf 50 700 Td (OK) Tj ET",
+            ),
+        ));
+        let dag_pdf = build_pdf_from_objects(&objs, "");
+        let (pages_dag, _) = extract_pages_with_meta(&dag_pdf).expect("bounded dag");
+        assert!(!pages_dag[0].1.is_empty());
     }
 }

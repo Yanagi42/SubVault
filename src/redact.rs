@@ -43,6 +43,9 @@ pub struct RedactRequest {
 enum InputKind {
     Pdf,
     Html,
+    Email,
+    Xlsx,
+    Xml,
     Text,
 }
 
@@ -51,6 +54,9 @@ impl InputKind {
         match self {
             InputKind::Pdf => "pdf",
             InputKind::Html => "html",
+            InputKind::Email => "email",
+            InputKind::Xlsx => "xlsx",
+            InputKind::Xml => "xml",
             InputKind::Text => "text",
         }
     }
@@ -507,23 +513,47 @@ fn redact_loaded(loaded: &LoadedInput, redact_terms: Vec<String>) -> Result<Reda
         InputKind::Pdf => redact_pdf(&loaded.bytes, &mut redactor)?,
         InputKind::Html => {
             let allow_non_utf8 = loaded.vault_format.is_none_or(|v| v >= 6);
-            let (text, _) = super::html::decode_html_bytes(&loaded.bytes, allow_non_utf8)
-                .ok_or_else(|| {
-                    Fail::new(EXIT_REJECTED, "Rejected", "invalid_utf8")
-                        .extra("read_only", json!(true))
-                        .extra("output_written", json!(false))
-                })?;
+            let decoded = if allow_non_utf8 {
+                crate::html_dom::decode_html_bytes_general(&loaded.bytes)
+            } else {
+                super::html::decode_html_bytes(&loaded.bytes, false)
+            };
+            let (text, _) = decoded.ok_or_else(|| {
+                Fail::new(EXIT_REJECTED, "Rejected", "invalid_utf8")
+                    .extra("read_only", json!(true))
+                    .extra("output_written", json!(false))
+            })?;
             redact_html(&text, &mut redactor)
         }
+        InputKind::Email => redact_email(&loaded.bytes, &mut redactor)?,
+        InputKind::Xlsx => redact_xlsx(&loaded.bytes, &mut redactor)?,
+        InputKind::Xml => redact_xml(&loaded.bytes, &mut redactor)?,
         InputKind::Text => {
             let is_csv = loaded
                 .media_type
                 .as_deref()
                 .is_some_and(|m| m.to_ascii_lowercase().starts_with("text/csv"));
+            let allow_non_utf8 = loaded.vault_format.is_none_or(|v| v >= 6);
             let text: Cow<'_, str> = match std::str::from_utf8(&loaded.bytes) {
-                Ok(s) => Cow::Borrowed(s),
+                Ok(s) => Cow::Borrowed(s.strip_prefix('\u{feff}').unwrap_or(s)),
                 Err(_) if is_csv => {
-                    let (decoded, _) = crate::real_extract::decode_csv_bytes(&loaded.bytes);
+                    if looks_like_binary_non_text(&loaded.bytes) {
+                        return Err(Fail::new(EXIT_REJECTED, "Rejected", "invalid_utf8")
+                            .extra("read_only", json!(true))
+                            .extra("output_written", json!(false)));
+                    }
+                    let (decoded, _) =
+                        super::csv_ingest::statement::decode_csv_bytes(&loaded.bytes);
+                    Cow::Owned(decoded)
+                }
+                Err(_) if allow_non_utf8 => {
+                    let Some((decoded, _)) =
+                        crate::html_dom::decode_html_bytes_general(&loaded.bytes)
+                    else {
+                        return Err(Fail::new(EXIT_REJECTED, "Rejected", "invalid_utf8")
+                            .extra("read_only", json!(true))
+                            .extra("output_written", json!(false)));
+                    };
                     Cow::Owned(decoded)
                 }
                 Err(_) => {
@@ -663,7 +693,11 @@ fn format_header(kind: InputKind) -> (String, usize) {
             "<!--\n=== SUBVAULT REDACTED TEMPLATE — REVIEW MANUALLY BEFORE SHARING ===\ninput_kind: html\nredaction_rules: redact-template-1\nwarning: Automated redaction is best-effort. Manually inspect every line before sharing.\n=== END HEADER ===\n-->\n".to_string(),
             7,
         ),
-        InputKind::Pdf | InputKind::Text => (
+        InputKind::Pdf
+        | InputKind::Email
+        | InputKind::Xlsx
+        | InputKind::Xml
+        | InputKind::Text => (
             format!(
                 "=== SUBVAULT REDACTED TEMPLATE — REVIEW MANUALLY BEFORE SHARING ===\n# input_kind: {}\n# redaction_rules: {REDACTION_RULES_VERSION}\n# warning: Automated redaction is best-effort. Manually inspect every line before sharing.\n=== END HEADER ===\n",
                 kind.as_str()
@@ -728,8 +762,18 @@ fn load_external_source(path: &Path) -> Result<LoadedInput, Fail> {
     let media_type = path
         .extension()
         .and_then(|e| e.to_str())
-        .filter(|e| e.eq_ignore_ascii_case("csv"))
-        .map(|_| "text/csv".to_string());
+        .map(|e| e.to_ascii_lowercase())
+        .and_then(|ext| match ext.as_str() {
+            "pdf" => Some("application/pdf".to_string()),
+            "html" | "htm" => Some("text/html".to_string()),
+            "eml" => Some(super::html::EML_MEDIA_TYPE.to_string()),
+            "mhtml" | "mht" => Some(super::html::MHTML_MEDIA_TYPE.to_string()),
+            "xlsx" | "xls" => Some(super::csv_ingest::XLSX_MEDIA_TYPE.to_string()),
+            "xml" => Some("application/xml".to_string()),
+            "csv" => Some("text/csv".to_string()),
+            "txt" => Some("text/plain".to_string()),
+            _ => None,
+        });
     Ok(LoadedInput {
         bytes,
         media_type,
@@ -776,16 +820,80 @@ fn load_vault_source(vault: &Path, source_id: &str, auth: &AuthInput) -> Result<
     })
 }
 
+fn looks_like_binary_non_text(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xFF\xD8\xFF")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"%PDF-")
+    {
+        return true;
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    bytes.iter().take(4096).any(|&b| b == 0)
+}
+
 fn detect_kind(bytes: &[u8], media_type: Option<&str>) -> InputKind {
-    if bytes.starts_with(b"%PDF-") || media_type == Some("application/pdf") {
+    let mt_low = media_type.map(|m| m.to_ascii_lowercase());
+    if bytes.starts_with(b"%PDF-")
+        || mt_low
+            .as_deref()
+            .is_some_and(|m| m.starts_with("application/pdf"))
+    {
         return InputKind::Pdf;
     }
-    if media_type.is_some_and(|mt| mt.to_ascii_lowercase().starts_with("text/html")) {
+    if mt_low
+        .as_deref()
+        .is_some_and(|m| m.contains("spreadsheetml") || m.contains("ms-excel"))
+        || super::csv_ingest::xlsx::has_ole2_signature(bytes)
+    {
+        return InputKind::Xlsx;
+    }
+    if super::csv_ingest::xlsx::has_zip_signature(bytes) {
+        let insp = super::csv_ingest::xlsx::inspect_zip(bytes);
+        if insp.kind == super::csv_ingest::xlsx::ZipKind::XlsxWorkbook {
+            return InputKind::Xlsx;
+        }
+    }
+    if mt_low.as_deref().is_some_and(|m| {
+        m.starts_with("message/rfc822")
+            || m.starts_with("multipart/related")
+            || m.contains("mimearchive")
+    }) || crate::mime::looks_like_eml_or_mhtml(bytes).is_some()
+    {
+        return InputKind::Email;
+    }
+    if mt_low
+        .as_deref()
+        .is_some_and(|m| m.starts_with("text/html"))
+    {
         return InputKind::Html;
     }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let probe: String = text.trim_start().chars().take(256).collect();
+    if mt_low
+        .as_deref()
+        .is_some_and(|m| m.starts_with("application/xml") || m.starts_with("text/xml"))
+    {
+        return InputKind::Xml;
+    }
+    let decoded_probe: Option<Cow<'_, str>> = match std::str::from_utf8(bytes) {
+        Ok(s) => Some(Cow::Borrowed(s.strip_prefix('\u{feff}').unwrap_or(s))),
+        Err(_) => crate::html_dom::decode_html_bytes_general(bytes).map(|(s, _)| Cow::Owned(s)),
+    };
+    if let Some(text) = decoded_probe {
+        let probe: String = text.trim_start().chars().take(512).collect();
         let lower = probe.to_ascii_lowercase();
+        if (lower.starts_with("<?xml")
+            && !lower.contains("<!doctype html")
+            && !lower.contains("<html"))
+            || probe.starts_with("<EInvoice")
+            || probe.contains("<EInvoice")
+            || probe.contains("<TaxSupervisionInfo")
+        {
+            return InputKind::Xml;
+        }
         if lower.starts_with("<!doctype html")
             || lower.starts_with("<html")
             || lower.starts_with("<table")
@@ -800,6 +908,334 @@ fn detect_kind(bytes: &[u8], media_type: Option<&str>) -> InputKind {
         }
     }
     InputKind::Text
+}
+
+fn redact_email(bytes: &[u8], redactor: &mut Redactor) -> Result<(String, Vec<usize>), Fail> {
+    let Some(parsed) = crate::mime::parse_email_or_mhtml(bytes) else {
+        return Err(reject("email_redaction_unsupported"));
+    };
+    let mut out = String::new();
+    let mut redacted_lines = Vec::new();
+    let mut line_no = 0usize;
+
+    let has_any_header = parsed.headers.from.is_some()
+        || parsed.headers.to.is_some()
+        || parsed.headers.delivered_to.is_some()
+        || parsed.headers.subject.is_some()
+        || parsed.headers.date.is_some();
+
+    if has_any_header {
+        line_no += 1;
+        out.push_str("--- EMAIL HEADERS ---\n");
+        // Always redact full From/To/Delivered-To header values so personal display names &
+        // email addresses never leak, even on forwarded personal receipts.
+        for (label, val_opt) in [
+            ("From", parsed.headers.from.as_deref()),
+            ("To", parsed.headers.to.as_deref()),
+            ("Delivered-To", parsed.headers.delivered_to.as_deref()),
+        ] {
+            if let Some(val) = val_opt.map(str::trim).filter(|v| !v.is_empty()) {
+                line_no += 1;
+                let ph = redactor.field_placeholder(val);
+                out.push_str(&format!("{label}: {ph}\n"));
+                redacted_lines.push(line_no);
+            }
+        }
+        for (label, val_opt) in [
+            ("Subject", parsed.headers.subject.as_deref()),
+            ("Date", parsed.headers.date.as_deref()),
+        ] {
+            if let Some(val) = val_opt.map(str::trim).filter(|v| !v.is_empty()) {
+                line_no += 1;
+                let (redacted, changed) = redactor.redact_line(&format!("{label}: {val}"));
+                if changed {
+                    redacted_lines.push(line_no);
+                }
+                out.push_str(&redacted);
+                out.push('\n');
+            }
+        }
+    }
+
+    line_no += 1;
+    out.push_str("--- EMAIL BODY ---\n");
+    let body_lines: Vec<String> = if let Some(ref html) = parsed.html_body {
+        let visible = crate::html_dom::extract_visible_text_lines(html);
+        if !visible.is_empty() {
+            visible
+        } else if let Some(ref plain) = parsed.text_body {
+            plain
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .split('\n')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else if let Some(ref plain) = parsed.text_body {
+        plain
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for line in body_lines {
+        line_no += 1;
+        let (redacted, changed) = redactor.redact_line(&line);
+        if changed {
+            redacted_lines.push(line_no);
+        }
+        out.push_str(&redacted);
+        out.push('\n');
+    }
+
+    if parsed.has_pdf_attachment {
+        // Omit attachment filename & binary payload so personal filenames and base64 blobs never leak.
+        out.push_str("# attachments: pdf_attachment_omitted\n");
+    }
+
+    Ok((out, redacted_lines))
+}
+
+fn is_xlsx_sensitive_col_header(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('\u{feff}');
+    if is_sensitive_label(trimmed) {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(
+        compact.as_str(),
+        "交易单号"
+            | "商户单号"
+            | "商家订单号"
+            | "对方账号"
+            | "备注"
+            | "买家备注"
+            | "收款方账号"
+            | "付款方账号"
+    ) || matches!(
+        low.as_str(),
+        "order id"
+            | "order number"
+            | "transaction id"
+            | "reference"
+            | "memo"
+            | "note"
+            | "notes"
+            | "remark"
+            | "remarks"
+    )
+}
+
+fn is_xlsx_amount_col_header(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('\u{feff}');
+    let low = trimmed.to_ascii_lowercase();
+    let base_low = low.split(['(', '[']).next().unwrap_or(&low).trim();
+    trimmed.contains("金额")
+        || trimmed.contains("实付")
+        || trimmed.contains("余额")
+        || trimmed.contains("单价")
+        || trimmed.contains("税额")
+        || matches!(
+            base_low,
+            "amount"
+                | "total"
+                | "total amount"
+                | "amount paid"
+                | "debit"
+                | "credit"
+                | "balance"
+                | "price"
+                | "fee"
+                | "tax"
+                | "gross"
+                | "net"
+        )
+}
+
+fn redact_bare_amount_cell(cell: &str, redactor: &mut Redactor) -> (String, bool) {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    let before = redactor.counts.total_redactions();
+    let inline = redactor.redact_inline_only(trimmed);
+    if redactor.counts.total_redactions() > before {
+        return (inline, true);
+    }
+    let stripped_sign = trimmed
+        .strip_prefix(['-', '+', '\u{2212}'])
+        .unwrap_or(trimmed);
+    let sign = &trimmed[..trimmed.len() - stripped_sign.len()];
+    let inner = stripped_sign
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(stripped_sign)
+        .trim();
+    if crate::real_extract::normalize_amount_text(inner).is_some() {
+        let ph = redactor.amount_placeholder(inner);
+        let rendered = if stripped_sign.starts_with('(') && stripped_sign.ends_with(')') {
+            format!("{sign}({ph})")
+        } else {
+            format!("{sign}{ph}")
+        };
+        return (rendered, true);
+    }
+    (inline, false)
+}
+
+fn redact_xlsx(bytes: &[u8], redactor: &mut Redactor) -> Result<(String, Vec<usize>), Fail> {
+    let rows = super::csv_ingest::xlsx::parse_xlsx_rows(bytes).map_err(|reason| {
+        reject("xlsx_redaction_unsupported").extra("xlsx_reason", json!(reason))
+    })?;
+    let mut out = String::new();
+    let mut redacted_lines = Vec::new();
+    let mut sensitive_cols: Vec<usize> = Vec::new();
+    let mut amount_cols: Vec<usize> = Vec::new();
+    let mut header_seen = false;
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let line_no = row_idx + 1;
+        // Detect the tabular header row once (row with >= 3 non-empty cells containing an amount
+        // or date/sensitive column header) so subsequent rows redact bare amounts & PII columns.
+        if !header_seen && row.len() >= 3 {
+            let has_amt = row.iter().any(|c| is_xlsx_amount_col_header(c));
+            let has_meta = row.iter().any(|c| {
+                is_xlsx_sensitive_col_header(c)
+                    || c.contains("时间")
+                    || c.contains("日期")
+                    || c.to_ascii_lowercase().contains("date")
+            });
+            if has_amt && has_meta {
+                header_seen = true;
+                for (ci, col) in row.iter().enumerate() {
+                    if is_xlsx_sensitive_col_header(col) {
+                        sensitive_cols.push(ci);
+                    }
+                    if is_xlsx_amount_col_header(col) {
+                        amount_cols.push(ci);
+                    }
+                }
+                let mut cells_out = Vec::with_capacity(row.len());
+                let mut row_changed = false;
+                for col in row {
+                    let (r, ch) = redactor.redact_line(col);
+                    row_changed |= ch;
+                    cells_out.push(r);
+                }
+                if row_changed {
+                    redacted_lines.push(line_no);
+                }
+                out.push_str(&cells_out.join(" | "));
+                out.push('\n');
+                continue;
+            }
+        }
+
+        let mut cells_out = Vec::with_capacity(row.len());
+        let mut row_changed = false;
+        for (ci, cell) in row.iter().enumerate() {
+            let trimmed = cell.trim();
+            if trimmed.is_empty() {
+                cells_out.push(String::new());
+                continue;
+            }
+            if header_seen && sensitive_cols.contains(&ci) {
+                let after_terms = redactor.redact_custom_terms(trimmed);
+                let replaced = if is_only_placeholders(&after_terms) {
+                    after_terms
+                } else {
+                    redactor.field_placeholder(trimmed)
+                };
+                row_changed = true;
+                cells_out.push(replaced);
+            } else if header_seen && amount_cols.contains(&ci) {
+                let (r, ch) = redact_bare_amount_cell(trimmed, redactor);
+                row_changed |= ch;
+                cells_out.push(r);
+            } else {
+                let (r, ch) = redactor.redact_line(trimmed);
+                row_changed |= ch;
+                cells_out.push(r);
+            }
+        }
+        if row_changed {
+            redacted_lines.push(line_no);
+        }
+        out.push_str(&cells_out.join(" | "));
+        out.push('\n');
+    }
+
+    Ok((out, redacted_lines))
+}
+
+fn redact_xml(bytes: &[u8], redactor: &mut Redactor) -> Result<(String, Vec<usize>), Fail> {
+    if let Some(fp) = super::csv_ingest::xlsx::parse_fapiao_xml(bytes) {
+        let mut out = String::new();
+        let mut redacted_lines = Vec::new();
+        let mut line_no = 0usize;
+
+        let mut push_redacted = |line: String, redactor: &mut Redactor| {
+            line_no += 1;
+            let (redacted, changed) = redactor.redact_line(&line);
+            if changed {
+                redacted_lines.push(line_no);
+            }
+            out.push_str(&redacted);
+            out.push('\n');
+        };
+
+        if let Some(ref inv_type) = fp.invoice_type {
+            push_redacted(format!("发票类型：{inv_type}"), redactor);
+        }
+        if let Some(ref inv_no) = fp.invoice_number {
+            push_redacted(format!("发票号码：{inv_no}"), redactor);
+        }
+        if let Some(ref date) = fp.issue_date {
+            push_redacted(format!("开票日期：{date}"), redactor);
+        }
+        if let Some(ref buyer) = fp.buyer_name {
+            push_redacted(format!("购买方名称：{buyer}"), redactor);
+        }
+        if let Some(ref seller) = fp.seller_name {
+            push_redacted(format!("销售方名称：{seller}"), redactor);
+        }
+        if let Some(ref cat) = fp.item_category {
+            push_redacted(format!("商品类别：{cat}"), redactor);
+        }
+        for item in &fp.item_names {
+            push_redacted(format!("项目名称：{item}"), redactor);
+        }
+        if let Some(ref amt) = fp.amount_text {
+            let sign = if fp.is_credit_note { "-" } else { "" };
+            push_redacted(format!("价税合计：{sign}¥{amt}"), redactor);
+        }
+        if let Some(ref remark) = fp.remark {
+            let trimmed = remark.trim();
+            if !trimmed.is_empty() {
+                line_no += 1;
+                let ph = redactor.field_placeholder(trimmed);
+                out.push_str(&format!("备注：{ph}\n"));
+                redacted_lines.push(line_no);
+            }
+        }
+        return Ok((out, redacted_lines));
+    }
+
+    let Some((decoded, _)) = crate::html_dom::decode_html_bytes_general(bytes) else {
+        return Err(Fail::new(EXIT_REJECTED, "Rejected", "invalid_utf8")
+            .extra("read_only", json!(true))
+            .extra("output_written", json!(false)));
+    };
+    Ok(redact_html(&decoded, redactor))
 }
 
 fn redact_pdf(bytes: &[u8], redactor: &mut Redactor) -> Result<(String, Vec<usize>), Fail> {
@@ -1332,6 +1768,8 @@ const ASCII_SENSITIVE_LABELS: &[&str] = &[
     "account email",
     "account name",
     "account id",
+    "apple account",
+    "your account",
     "customer email",
     "customer name",
     "payment method",
@@ -1393,11 +1831,22 @@ const CJK_SENSITIVE_LABELS: &[&str] = &[
     "订单编号",
     "交易单号",
     "商户单号",
+    "商家订单号",
     "流水号",
     "客户姓名",
     "账单地址",
     "付款方式",
     "收件人",
+    "微信昵称",
+    "微信号",
+    "支付宝账户",
+    "支付宝账号",
+    "导出账户",
+    "导出账号",
+    "对方账号",
+    "您的账号",
+    "你的账号",
+    "昵称",
     "姓名",
     "账户",
     "账号",
@@ -2904,6 +3353,384 @@ mod tests {
             "user42",
         ] {
             assert!(!out.contains(secret), "leaked {secret:?} in:\n{out}");
+        }
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn zip_crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = zip_crc32(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            // Local file header (method 0 = stored)
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn unwrap_redact(res: Result<RedactedPayload, Fail>) -> RedactedPayload {
+        res.unwrap_or_else(|err| panic!("redact_loaded failed: {}", err.into_report().body))
+    }
+
+    #[test]
+    fn redacts_eml_and_mhtml_headers_qp_base64_and_omits_raw_attachments() {
+        // 1. `.eml` with RFC 2047 headers, QP HTML body, base64 plain text, and base64 PDF attachment
+        let eml = concat!(
+            "From: =?UTF-8?B?S2VzdHJlbCBQYXk=?= <billing@kestrelpay.example>\r\n",
+            "To: Alice Secretperson <alice.secret@private.example>\r\n",
+            "Subject: Receipt #INV-77889900 for alice.secret@private.example on Oct 5, 2026\r\n",
+            "Date: Mon, 05 Oct 2026 10:00:00 +0800\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix1\"\r\n\r\n",
+            "--mix1\r\n",
+            "Content-Type: multipart/alternative; boundary=\"alt1\"\r\n\r\n",
+            "--alt1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "UGxhaW4gdGV4dCBib2R5\r\n",
+            "--alt1\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<html><body><script>var tok='LEAK_SCRIPT_TOKEN';</script>",
+            "<p>Customer Name: Alice Secretperson</p>",
+            "<p>Your account: alice.secret@private.example</p>",
+            "<p>Amount paid: $29.=\r\n95</p>",
+            "<p>Order: ORD-55443322</p>",
+            "</body></html>\r\n",
+            "--alt1--\r\n",
+            "--mix1\r\n",
+            "Content-Type: application/pdf; name=\"Alice_Secret_Invoice.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQKJVNFQ1JFVF9QREZfQkxPQg==\r\n",
+            "--mix1--\r\n"
+        );
+        let loaded_eml = LoadedInput {
+            bytes: eml.as_bytes().to_vec(),
+            media_type: Some(super::super::html::EML_MEDIA_TYPE.into()),
+            input_mode: "external_file",
+            source_id: None,
+            vault_format: None,
+            protection: None,
+        };
+        let payload = unwrap_redact(redact_loaded(&loaded_eml, Vec::new()));
+        assert_eq!(payload.kind, InputKind::Email);
+        let out = &payload.final_output;
+        assert!(out.contains("# input_kind: email"), "{out}");
+        assert!(out.contains("--- EMAIL HEADERS ---"), "{out}");
+        assert!(out.contains("From: [REDACTED_FIELD_"), "{out}");
+        assert!(out.contains("To: [REDACTED_FIELD_"), "{out}");
+        assert!(out.contains("--- EMAIL BODY ---"), "{out}");
+        assert!(out.contains("Amount paid: $[AMOUNT_"), "{out}");
+        assert!(
+            out.contains("# attachments: pdf_attachment_omitted"),
+            "{out}"
+        );
+        for secret in [
+            "Kestrel Pay",
+            "billing@kestrelpay.example",
+            "Alice Secretperson",
+            "alice.secret@private.example",
+            "INV-77889900",
+            "ORD-55443322",
+            "29.95",
+            "LEAK_SCRIPT_TOKEN",
+            "Alice_Secret_Invoice.pdf",
+            "JVBERi0xLjQK",
+            "UGxhaW4gdGV4dCBib2R5",
+            "=20",
+        ] {
+            assert!(!out.contains(secret), "EML leaked {secret:?}:\n{out}");
+        }
+
+        // 2. `.mhtml` webmail wrapper with embedded iframe receipt
+        let mhtml = concat!(
+            "From: <Saved by Blink>\r\n",
+            "Subject: QQ Mail\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; type=\"text/html\"; boundary=\"mht1\"\r\n\r\n",
+            "--mht1\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Location: https://mail.qq.com/cgi-bin/frame_html\r\n\r\n",
+            "<html><body><nav>收件箱</nav><iframe src=\"cid:body\"></iframe></body></html>\r\n",
+            "--mht1\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Location: cid:body\r\n\r\n",
+            "<html><body><p>您的账号：secret.qq@qq.com</p><p>实付金额：¥68.00</p></body></html>\r\n",
+            "--mht1--\r\n"
+        );
+        let loaded_mht = LoadedInput {
+            bytes: mhtml.as_bytes().to_vec(),
+            media_type: Some(super::super::html::MHTML_MEDIA_TYPE.into()),
+            input_mode: "external_file",
+            source_id: None,
+            vault_format: None,
+            protection: None,
+        };
+        let payload_mht = unwrap_redact(redact_loaded(&loaded_mht, Vec::new()));
+        assert_eq!(payload_mht.kind, InputKind::Email);
+        assert!(payload_mht.final_output.contains("¥[AMOUNT_"));
+        for secret in ["secret.qq@qq.com", "68.00", "--mht1"] {
+            assert!(
+                !payload_mht.final_output.contains(secret),
+                "MHTML leaked {secret:?}:\n{}",
+                payload_mht.final_output
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_xlsx_workbook_rows_including_names_emails_bare_amounts_and_order_ids() {
+        let shared_strings = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+            "<si><t>微信昵称：[张三丰]</t></si>",
+            "<si><t>导出账号：alice.wx@private.cn</t></si>",
+            "<si><t>交易时间</t></si>",
+            "<si><t>交易对方</t></si>",
+            "<si><t>商品</t></si>",
+            "<si><t>金额(元)</t></si>",
+            "<si><t>交易单号</t></si>",
+            "<si><t>备注</t></si>",
+            "<si><t>2026-10-01 09:00:00</t></si>",
+            "<si><t>Kestrel Cloud</t></si>",
+            "<si><t>Pro Plan (bob@secret.dev)</t></si>",
+            "<si><t>WX9988776655</t></si>",
+            "<si><t>给李四代付</t></si>",
+            "</sst>"
+        );
+        let sheet1 = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
+            "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row>",
+            "<row r=\"2\"><c r=\"A2\" t=\"s\"><v>1</v></c></row>",
+            "<row r=\"3\">",
+            "<c r=\"A3\" t=\"s\"><v>2</v></c><c r=\"B3\" t=\"s\"><v>3</v></c>",
+            "<c r=\"C3\" t=\"s\"><v>4</v></c><c r=\"D3\" t=\"s\"><v>5</v></c>",
+            "<c r=\"E3\" t=\"s\"><v>6</v></c><c r=\"F3\" t=\"s\"><v>7</v></c>",
+            "</row>",
+            "<row r=\"4\">",
+            "<c r=\"A4\" t=\"s\"><v>8</v></c><c r=\"B4\" t=\"s\"><v>9</v></c>",
+            "<c r=\"C4\" t=\"s\"><v>10</v></c><c r=\"D4\"><v>68.00</v></c>",
+            "<c r=\"E4\" t=\"s\"><v>11</v></c><c r=\"F4\" t=\"s\"><v>12</v></c>",
+            "</row>",
+            "</sheetData></worksheet>"
+        );
+        let workbook = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+            "<sheets><sheet name=\"Sheet1\" sheetId=\"1\"/></sheets></workbook>"
+        );
+        let content_types = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"
+        );
+        let xlsx_bytes = build_stored_zip(&[
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("xl/workbook.xml", workbook.as_bytes()),
+            ("xl/sharedStrings.xml", shared_strings.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ]);
+
+        let loaded = LoadedInput {
+            bytes: xlsx_bytes,
+            media_type: Some(super::super::csv_ingest::XLSX_MEDIA_TYPE.into()),
+            input_mode: "external_file",
+            source_id: None,
+            vault_format: None,
+            protection: None,
+        };
+        let payload = unwrap_redact(redact_loaded(&loaded, Vec::new()));
+        assert_eq!(payload.kind, InputKind::Xlsx);
+        let out = &payload.final_output;
+        assert!(out.contains("# input_kind: xlsx"), "{out}");
+        assert!(
+            out.contains("交易时间 | 交易对方 | 商品 | 金额(元)"),
+            "{out}"
+        );
+        assert!(out.contains("[AMOUNT_"), "{out}");
+        assert!(out.contains("[REDACTED_FIELD_"), "{out}");
+        assert!(out.contains("[REDACTED_EMAIL_"), "{out}");
+        for secret in [
+            "张三丰",
+            "alice.wx@private.cn",
+            "bob@secret.dev",
+            "68.00",
+            "WX9988776655",
+            "给李四代付",
+            "2026-10-01",
+            "PK\x03\x04",
+        ] {
+            assert!(!out.contains(secret), "XLSX leaked {secret:?}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn redacts_non_utf8_text_csv_html_and_chinese_fapiao_xml() {
+        // 1. GB18030 `.txt`
+        let txt_zh = "姓名：王小明\n邮箱：wang@secret.cn\n实付金额：¥88.00\n";
+        let (gbk_txt, _, _) = encoding_rs::GB18030.encode(txt_zh);
+        let p_txt = unwrap_redact(redact_loaded(
+            &LoadedInput {
+                bytes: gbk_txt.into_owned(),
+                media_type: Some("text/plain".into()),
+                input_mode: "external_file",
+                source_id: None,
+                vault_format: None,
+                protection: None,
+            },
+            Vec::new(),
+        ));
+        assert_eq!(p_txt.kind, InputKind::Text);
+        assert!(p_txt.final_output.contains("¥[AMOUNT_"));
+        assert!(!p_txt.final_output.contains("王小明"));
+        assert!(!p_txt.final_output.contains("wang@secret.cn"));
+        assert!(!p_txt.final_output.contains("88.00"));
+
+        // 2. UTF-16LE BOM `.csv`
+        let csv_src = "Date,Account,Amount\r\n2026-10-05,alice@corp.dev,$19.99\r\n";
+        let mut csv_u16 = vec![0xFFu8, 0xFEu8];
+        for u in csv_src.encode_utf16() {
+            csv_u16.extend_from_slice(&u.to_le_bytes());
+        }
+        let p_csv = unwrap_redact(redact_loaded(
+            &LoadedInput {
+                bytes: csv_u16,
+                media_type: Some("text/csv".into()),
+                input_mode: "external_file",
+                source_id: None,
+                vault_format: None,
+                protection: None,
+            },
+            Vec::new(),
+        ));
+        assert_eq!(p_csv.kind, InputKind::Text);
+        assert!(!p_csv.final_output.contains("alice@corp.dev"));
+        assert!(!p_csv.final_output.contains("19.99"));
+        assert!(!p_csv.final_output.contains("2026-10-05"));
+
+        // 3. GB18030 `.html` decoded via `html_dom::decode_html_bytes_general`
+        let html_zh = "<html><head><meta charset=\"gbk\"></head><body><table><tr><th>姓名</th><td>赵钱孙</td></tr><tr><th>实付金额</th><td>¥120.00</td></tr></table></body></html>";
+        let (gbk_html, _, _) = encoding_rs::GB18030.encode(html_zh);
+        let p_html = unwrap_redact(redact_loaded(
+            &LoadedInput {
+                bytes: gbk_html.into_owned(),
+                media_type: None,
+                input_mode: "external_file",
+                source_id: None,
+                vault_format: None,
+                protection: None,
+            },
+            Vec::new(),
+        ));
+        assert_eq!(p_html.kind, InputKind::Html);
+        assert!(p_html.final_output.contains("¥[AMOUNT_"));
+        assert!(!p_html.final_output.contains("赵钱孙"));
+        assert!(!p_html.final_output.contains("120.00"));
+
+        // 4. Chinese 数电票 `.xml`
+        let fapiao_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<EInvoice>",
+            "<Header><EInvoiceTag>电子发票（普通发票）</EInvoiceTag></Header>",
+            "<EInvoiceData>",
+            "<SellerInformation><SellerName>星澜算力科技有限公司</SellerName></SellerInformation>",
+            "<BuyerInformation><BuyerName>张三个人秘密工作室</BuyerName></BuyerInformation>",
+            "<BasicInformation><TotalTax-includedAmount>98.00</TotalTax-includedAmount>",
+            "<Remark>订单号ORD-998877 手机13812345678</Remark></BasicInformation>",
+            "<IssuItemInformation><ItemName>*信息技术服务*云算力年卡</ItemName></IssuItemInformation>",
+            "</EInvoiceData>",
+            "<TaxSupervisionInfo><InvoiceNumber>24112000000123456789</InvoiceNumber>",
+            "<IssueTime>2026-10-20</IssueTime></TaxSupervisionInfo>",
+            "</EInvoice>"
+        );
+        let p_xml = unwrap_redact(redact_loaded(
+            &LoadedInput {
+                bytes: fapiao_xml.as_bytes().to_vec(),
+                media_type: Some("application/xml".into()),
+                input_mode: "external_file",
+                source_id: None,
+                vault_format: None,
+                protection: None,
+            },
+            Vec::new(),
+        ));
+        assert_eq!(p_xml.kind, InputKind::Xml);
+        let xout = &p_xml.final_output;
+        assert!(xout.contains("# input_kind: xml"), "{xout}");
+        assert!(xout.contains("发票号码：[REDACTED_FIELD_"), "{xout}");
+        assert!(xout.contains("购买方名称：[REDACTED_FIELD_"), "{xout}");
+        assert!(xout.contains("价税合计：¥[AMOUNT_"), "{xout}");
+        assert!(xout.contains("备注：[REDACTED_FIELD_"), "{xout}");
+        for secret in [
+            "张三个人秘密工作室",
+            "24112000000123456789",
+            "2026-10-20",
+            "98.00",
+            "ORD-998877",
+            "13812345678",
+        ] {
+            assert!(!xout.contains(secret), "XML leaked {secret:?}:\n{xout}");
         }
     }
 }

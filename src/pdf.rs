@@ -110,7 +110,7 @@ fn submit_inner(req: PdfRequest) -> Result<Value, Fail> {
     journal.state = "object_ready".into();
     journal::write_with_cipher(&session.root, &journal, &session.cipher)?;
 
-    let (extracted, hints) = extract_for_session(&bytes, session.vault_format);
+    let (extracted, hints, meta) = extract_for_session(&bytes, session.vault_format);
     let committed = match commit(
         &session,
         &req,
@@ -120,6 +120,7 @@ fn submit_inner(req: PdfRequest) -> Result<Value, Fail> {
         &key,
         &extracted,
         &hints,
+        &meta,
     ) {
         Ok(body) => body,
         Err(fail) => {
@@ -580,29 +581,80 @@ fn replay(
 fn extract_for_session(
     bytes: &[u8],
     vault_format: i64,
-) -> (PdfExtraction, crate::real_extract::ExtractedHints) {
+) -> (
+    PdfExtraction,
+    crate::real_extract::ExtractedHints,
+    pdf_parse::PdfExtractionMeta,
+) {
     if vault_format < 6 {
         return (
             pdf_parse::extract(bytes),
             crate::real_extract::ExtractedHints::default(),
+            pdf_parse::PdfExtractionMeta::default(),
         );
     }
-    let (mut strict, pages_res) = pdf_parse::extract_strict_and_pages(bytes);
-    let real = match pages_res {
-        Ok(pages) => crate::real_extract::extract_real_pdf_from_pages(pages),
-        Err(reason) => crate::real_extract::RealBillExtraction {
-            status: "unsupported",
-            reason: Some(reason),
-            page_count: 0,
-            candidates: Vec::new(),
-            adopt_amount_idx: None,
-            adopt_period_idx: None,
-            hints: crate::real_extract::ExtractedHints::default(),
-        },
+    let (mut strict, pages_res) = pdf_parse::extract_strict_and_pages_with_meta(bytes);
+    let (mut real, mut meta) = match pages_res {
+        Ok((pages, meta)) => (
+            crate::real_extract::extract_real_pdf_from_pages(pages),
+            meta,
+        ),
+        Err(reason) => {
+            let m = pdf_parse::PdfExtractionMeta {
+                diagnostic_reason: Some(reason),
+                ..Default::default()
+            };
+            (
+                crate::real_extract::RealBillExtraction {
+                    status: "unsupported",
+                    reason: Some(reason),
+                    page_count: 0,
+                    candidates: Vec::new(),
+                    adopt_amount_idx: None,
+                    adopt_period_idx: None,
+                    hints: crate::real_extract::ExtractedHints::default(),
+                },
+                m,
+            )
+        }
     };
-    let hints = real.hints;
+    let hints = std::mem::take(&mut real.hints);
+
+    let convert_real = |real: crate::real_extract::RealBillExtraction| PdfExtraction {
+        status: real.status,
+        reason: real.reason,
+        page_count: real.page_count,
+        candidates: real
+            .candidates
+            .into_iter()
+            .map(|c| pdf_parse::PdfCandidate {
+                kind: c.kind,
+                usable: c.usable,
+                excerpt: c.excerpt,
+                value: c.value,
+                locator: c.locator,
+            })
+            .collect(),
+        adopt_amount_idx: real.adopt_amount_idx,
+        adopt_period_idx: real.adopt_period_idx,
+    };
+
+    // Never let `strict` hide a real-world conflict or an explicit credit-note / unpaid-order refusal
+    let real_refuses_paid = real.adopt_amount_idx.is_none()
+        && real.candidates.iter().any(|c| {
+            matches!(
+                c.kind.as_str(),
+                "credit_note_total" | "unjudged_order_total"
+            )
+        });
+    if real.status == "conflict" || real_refuses_paid {
+        meta.diagnostic_reason = real.reason;
+        return (convert_real(real), hints, meta);
+    }
+
     if strict.status == "conflict" {
-        return (strict, hints);
+        meta.diagnostic_reason = strict.reason;
+        return (strict, hints, meta);
     }
     let strict_has_amt = strict.adopt_amount_idx.is_some();
     let strict_has_per = strict.adopt_period_idx.is_some();
@@ -637,34 +689,56 @@ fn extract_for_session(
                 strict.reason = None;
             }
         }
-        return (strict, hints);
+        return (strict, hints, meta);
     }
     if real.adopt_amount_idx.is_some()
         || real.adopt_period_idx.is_some()
-        || real.status == "conflict"
         || !real.candidates.is_empty()
     {
-        let converted = PdfExtraction {
-            status: real.status,
-            reason: real.reason,
-            page_count: real.page_count,
-            candidates: real
-                .candidates
-                .into_iter()
-                .map(|c| pdf_parse::PdfCandidate {
-                    kind: c.kind,
-                    usable: c.usable,
-                    excerpt: c.excerpt,
-                    value: c.value,
-                    locator: c.locator,
-                })
-                .collect(),
-            adopt_amount_idx: real.adopt_amount_idx,
-            adopt_period_idx: real.adopt_period_idx,
-        };
-        return (converted, hints);
+        return (convert_real(real), hints, meta);
     }
-    (strict, hints)
+
+    if real.status == "unsupported" {
+        return (convert_real(real), hints, meta);
+    }
+
+    // Honest diagnostic reason when nothing matched in Format 6
+    if meta.extracted_chars == 0 {
+        let (status, reason) = if meta.unmapped_glyph_runs > 0 {
+            ("unsupported", Some("unmapped_font_encoding"))
+        } else if meta.has_image_xobjects {
+            ("no_match", Some("scanned_pdf_no_text"))
+        } else {
+            ("no_match", Some("no_extractable_text"))
+        };
+        meta.diagnostic_reason = reason;
+        return (
+            PdfExtraction {
+                status,
+                reason,
+                page_count: meta.page_count,
+                candidates: Vec::new(),
+                adopt_amount_idx: None,
+                adopt_period_idx: None,
+            },
+            hints,
+            meta,
+        );
+    }
+
+    meta.diagnostic_reason = Some("no_matching_lines");
+    (
+        PdfExtraction {
+            status: "no_match",
+            reason: Some("no_matching_lines"),
+            page_count: meta.page_count,
+            candidates: Vec::new(),
+            adopt_amount_idx: None,
+            adopt_period_idx: None,
+        },
+        hints,
+        meta,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -677,6 +751,7 @@ fn commit(
     key: &str,
     extracted: &PdfExtraction,
     hints: &crate::real_extract::ExtractedHints,
+    meta: &pdf_parse::PdfExtractionMeta,
 ) -> Result<Value, Fail> {
     let tx = session
         .conn
@@ -770,12 +845,26 @@ fn commit(
         ],
     )
     .map_err(|err| db_fail(err, "insert_run"))?;
-    let detail_plain = json!({
-        "extraction": extracted.status,
-        "reason": extracted.reason,
-        "page_count": extracted.page_count
-    })
-    .to_string();
+    let detail_plain = if session.vault_format >= 6 {
+        json!({
+            "extraction": extracted.status,
+            "reason": extracted.reason,
+            "page_count": extracted.page_count,
+            "extracted_chars": meta.extracted_chars,
+            "has_image_xobjects": meta.has_image_xobjects,
+            "unmapped_glyph_runs": meta.unmapped_glyph_runs,
+            "decrypted_empty_password": meta.decrypted_empty_password,
+            "skipped_bad_xobjects": meta.skipped_bad_xobjects
+        })
+        .to_string()
+    } else {
+        json!({
+            "extraction": extracted.status,
+            "reason": extracted.reason,
+            "page_count": extracted.page_count
+        })
+        .to_string()
+    };
     let detail_stored = session
         .cipher
         .encrypt_field(
@@ -1032,4 +1121,253 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex_encode(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pdf(objs: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        for (num, body) in objs {
+            out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        out.extend_from_slice(b"%%EOF\n");
+        out
+    }
+
+    fn stream_obj(dict_inner: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = format!("<< {dict_inner} /Length {} >>\nstream\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream");
+        out
+    }
+
+    fn utf16be_raw_hex(text: &str) -> String {
+        let mut s = String::from("<");
+        for u in text.encode_utf16() {
+            s.push_str(&format!("{u:04X}"));
+        }
+        s.push('>');
+        s
+    }
+
+    #[test]
+    fn format6_extract_for_session_handles_fapiao_saas_scanned_unmapped_and_refusals() {
+        // 1. Two-column Chinese 数电票 via /UniGB-UTF16-H (no /ToUnicode)
+        let fapiao_stream = format!(
+            "BT /F1 10 Tf\n\
+             1 0 0 1 180 790 Tm {} Tj\n\
+             1 0 0 1 400 775 Tm {} Tj\n\
+             1 0 0 1 50 750 Tm {} Tj\n\
+             1 0 0 1 320 750 Tm {} Tj\n\
+             1 0 0 1 50 735 Tm {} Tj\n\
+             1 0 0 1 320 735 Tm {} Tj\n\
+             1 0 0 1 50 680 Tm {} Tj\n\
+             1 0 0 1 280 680 Tm {} Tj\n\
+             1 0 0 1 360 680 Tm {} Tj\n\
+             1 0 0 1 440 680 Tm {} Tj\n\
+             1 0 0 1 50 660 Tm {} Tj\n\
+             1 0 0 1 280 660 Tm {} Tj\n\
+             1 0 0 1 360 660 Tm {} Tj\n\
+             1 0 0 1 440 660 Tm {} Tj\n\
+             1 0 0 1 50 630 Tm {} Tj\n\
+             1 0 0 1 360 630 Tm {} Tj\n\
+             1 0 0 1 440 630 Tm {} Tj\n\
+             1 0 0 1 50 605 Tm {} Tj\n\
+             1 0 0 1 380 605 Tm {} Tj\n\
+             ET\n",
+            utf16be_raw_hex("电子发票（普通发票）"),
+            utf16be_raw_hex("开票日期：2026年03月15日"),
+            utf16be_raw_hex("购买方信息"),
+            utf16be_raw_hex("销售方信息"),
+            utf16be_raw_hex("名称：张三"),
+            utf16be_raw_hex("名称：星澜算力科技有限公司"),
+            utf16be_raw_hex("项目名称"),
+            utf16be_raw_hex("数量"),
+            utf16be_raw_hex("单价"),
+            utf16be_raw_hex("金额"),
+            utf16be_raw_hex("*信息技术服务*星澜云年卡"),
+            utf16be_raw_hex("1"),
+            utf16be_raw_hex("92.45"),
+            utf16be_raw_hex("92.45"),
+            utf16be_raw_hex("合计"),
+            utf16be_raw_hex("¥92.45"),
+            utf16be_raw_hex("¥5.55"),
+            utf16be_raw_hex("价税合计（大写）玖拾捌圆整"),
+            utf16be_raw_hex("（小写）¥98.00"),
+        );
+        let fapiao_pdf = build_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj("", fapiao_stream.as_bytes())),
+            (
+                5,
+                b"<< /Type /Font /Subtype /Type0 /Encoding /UniGB-UTF16-H >>".to_vec(),
+            ),
+        ]);
+        let (ext, hints, meta) = extract_for_session(&fapiao_pdf, 6);
+        assert_eq!(ext.status, "matched");
+        let amt = &ext.candidates[ext.adopt_amount_idx.unwrap()];
+        assert_eq!(amt.value["currency"], "CNY");
+        assert_eq!(amt.value["amount_text"], "98.00");
+        assert_eq!(hints.bill_date.as_deref(), Some("2026-03-15"));
+        assert_eq!(hints.vendor.as_deref(), Some("星澜算力科技有限公司"));
+        assert_eq!(hints.plan_name.as_deref(), Some("*信息技术服务*星澜云年卡"));
+        assert_eq!(meta.unmapped_glyph_runs, 0);
+
+        // 1b. Two-column unseen SaaS PDF (sender vs Bill to, $0.00 amount due vs $20.00 paid, watermark)
+        let saas_stream = b"BT /F1 16 Tf 1 0 0 1 50 780 Tm (Receipt) Tj\n\
+            /F1 10 Tf\n\
+            1 0 0 1 50 755 Tm (Invoice number: NS-2026-0042) Tj\n\
+            1 0 0 1 50 740 Tm (Date paid: March 1, 2026) Tj\n\
+            1 0 0 1 50 710 Tm (From) Tj\n\
+            1 0 0 1 320 710 Tm (Bill to) Tj\n\
+            1 0 0 1 50 695 Tm (Northstar Compute Labs) Tj\n\
+            1 0 0 1 320 695 Tm (Alex Chen) Tj\n\
+            1 0 0 1 50 680 Tm (billing@northstar.example) Tj\n\
+            1 0 0 1 320 680 Tm (alex@example.test) Tj\n\
+            1 0 0 1 50 630 Tm (Description) Tj\n\
+            1 0 0 1 320 630 Tm (Qty) Tj\n\
+            1 0 0 1 390 630 Tm (Unit price) Tj\n\
+            1 0 0 1 480 630 Tm (Amount) Tj\n\
+            1 0 0 1 50 610 Tm (Compute Pro Plan) Tj\n\
+            1 0 0 1 320 610 Tm (1) Tj\n\
+            1 0 0 1 390 610 Tm ($20.00) Tj\n\
+            1 0 0 1 480 610 Tm ($20.00) Tj\n\
+            1 0 0 1 50 595 Tm (Mar 1 - Apr 1, 2026) Tj\n\
+            1 0 0 1 360 560 Tm (Amount due) Tj\n\
+            1 0 0 1 480 560 Tm ($0.00) Tj\n\
+            1 0 0 1 360 542 Tm (Amount paid) Tj\n\
+            1 0 0 1 480 542 Tm ($20.00) Tj\n\
+            0.7 0.7 -0.7 0.7 200 400 Tm (PAID WATERMARK) Tj\n\
+            ET\n";
+        let saas_pdf = build_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            ),
+            (4, stream_obj("", saas_stream)),
+        ]);
+        let (ext_saas, hints_saas, meta_saas) = extract_for_session(&saas_pdf, 6);
+        assert_eq!(ext_saas.status, "matched");
+        let amt_saas = &ext_saas.candidates[ext_saas.adopt_amount_idx.unwrap()];
+        assert_eq!(amt_saas.value["currency"], "USD");
+        assert_eq!(amt_saas.value["amount_text"], "20.00");
+        assert_eq!(hints_saas.bill_date.as_deref(), Some("2026-03-01"));
+        assert_eq!(hints_saas.vendor.as_deref(), Some("Northstar Compute Labs"));
+        assert_eq!(
+            hints_saas.account_label.as_deref(),
+            Some("alex@example.test")
+        );
+        assert!(meta_saas.extracted_chars > 0);
+
+        // 2. Scanned image-only PDF -> honest `scanned_pdf_no_text`
+        let scanned = build_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj("", b"q 595 0 0 842 0 0 cm /Im0 Do Q")),
+            (
+                5,
+                stream_obj("/Type /XObject /Subtype /Image /Width 1 /Height 1", b"\xff"),
+            ),
+        ]);
+        let (ext_sc, _, meta_sc) = extract_for_session(&scanned, 6);
+        assert_eq!(ext_sc.status, "no_match");
+        assert_eq!(ext_sc.reason, Some("scanned_pdf_no_text"));
+        assert!(ext_sc.adopt_amount_idx.is_none());
+        assert!(meta_sc.has_image_xobjects);
+
+        // 3. Unmapped /Identity-H PDF -> honest `unmapped_font_encoding`
+        let unmapped = build_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj("", b"BT /F1 10 Tf 50 700 Td <01A203B4> Tj ET")),
+            (
+                5,
+                b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>".to_vec(),
+            ),
+        ]);
+        let (ext_un, _, meta_un) = extract_for_session(&unmapped, 6);
+        assert_eq!(ext_un.status, "unsupported");
+        assert_eq!(ext_un.reason, Some("unmapped_font_encoding"));
+        assert!(meta_un.unmapped_glyph_runs > 0);
+
+        // 4. Strict period + conflicting real amounts MUST NOT hide real conflict
+        let conflict_pdf = build_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec()),
+            (
+                4,
+                stream_obj(
+                    "",
+                    b"BT (Service period: 2026-01-01 through 2026-01-31) Tj T* (Amount paid: $20.00) Tj T* (Total paid: $25.00) Tj ET",
+                ),
+            ),
+        ]);
+        let (ext_cf, _, _) = extract_for_session(&conflict_pdf, 6);
+        assert_eq!(ext_cf.status, "conflict");
+        assert!(ext_cf.adopt_amount_idx.is_none());
+
+        // 5. Strict period + credit note total MUST NOT hide refusal
+        let credit_pdf = build_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec()),
+            (
+                4,
+                stream_obj(
+                    "",
+                    b"BT (Credit Note) Tj T* (Service period: 2026-01-01 through 2026-01-31) Tj T* (Amount paid: $20.00) Tj ET",
+                ),
+            ),
+        ]);
+        let (ext_cn, _, _) = extract_for_session(&credit_pdf, 6);
+        assert!(ext_cn.adopt_amount_idx.is_none());
+        assert!(ext_cn
+            .candidates
+            .iter()
+            .any(|c| c.kind == "credit_note_total"));
+
+        // 6. Readable non-bill text PDF -> `no_matching_lines` (not `no_extractable_text`)
+        let plain_pdf = build_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            ),
+            (
+                4,
+                stream_obj(
+                    "",
+                    b"BT /F1 10 Tf 50 700 Td (Meeting notes for Tuesday) Tj ET",
+                ),
+            ),
+        ]);
+        let (ext_pl, _, meta_pl) = extract_for_session(&plain_pdf, 6);
+        assert_eq!(ext_pl.status, "no_match");
+        assert_eq!(ext_pl.reason, Some("no_matching_lines"));
+        assert!(meta_pl.extracted_chars > 0);
+    }
 }
