@@ -1,145 +1,152 @@
 # SubVault
 
-**Local-first, SHA-256 verifiable subscription, invoice, hardware warranty, and software-license vault — zero bank logins, zero inbox OAuth, and zero fabricated "Active/Expired" guesses.**
+**Keep every subscription plan, promo price jump, invoice PDF, warranty, and software license in one encrypted local vault.**
+
+SubVault combines SHA-256 original file custody with first-class subscription tracking, phased promo/trial pricing, unified currency analytics, and optional read-only multi-mailbox IMAP sync. Everything runs locally on your machine with no cloud server, bank login, or inbox OAuth token.
 
 [![CI](https://github.com/Yanagi42/SubVault/actions/workflows/ci.yml/badge.svg)](https://github.com/Yanagi42/SubVault/actions/workflows/ci.yml)
 [![Deploy Demo](https://github.com/Yanagi42/SubVault/actions/workflows/pages.yml/badge.svg)](https://github.com/Yanagi42/SubVault/actions/workflows/pages.yml)
 ![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
-![Local-First](https://img.shields.io/badge/storage-SQLite%20WAL%20%2B%20SHA--256%20%2B%20XChaCha20--Poly1305-047857)
+![Storage](https://img.shields.io/badge/storage-SQLite%20WAL%20%2B%20SHA--256%20%2B%20XChaCha20--Poly1305-047857)
 
-### Quick Links
+**[Try the Static Web Demo](https://yanagi42.github.io/SubVault/)** · **[Releases](https://github.com/Yanagi42/SubVault/releases)** · **[Release Notes](./RELEASE_NOTES.md)** · **[Changelog](./CHANGELOG.md)** · **[Roadmap](./docs/ROADMAP.md)** · **[Preservation Spec (中文)](./docs/SPEC-zh.md)** · **[Security](./SECURITY.md)**
 
-- **Live Static Web Demo (GitHub Pages):** **[https://yanagi42.github.io/SubVault/](https://yanagi42.github.io/SubVault/)** — preloaded synthetic corpus, SHA-256 duplicate detection, inline `correct`/`undo`, native CLI export verifier (`Open Native Export`), and `.zip` offline exit download
-- **Portable Bundles & Release Notes:** **[Releases](https://github.com/Yanagi42/SubVault/releases)** · [Release Notes (`RELEASE_NOTES.md`)](./RELEASE_NOTES.md) · [Changelog (`CHANGELOG.md`)](./CHANGELOG.md)
-- **Roadmap, Security & Contributing:** [Roadmap (`docs/ROADMAP.md`)](./docs/ROADMAP.md) · [Format 1–4 Preservation Spec (中文)](./docs/SPEC-zh.md) · [Security Policy (`SECURITY.md`)](./SECURITY.md) · [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md)
+> **Language note:** The `subvault-app` graphical workbench UI is in **Simplified Chinese** and parses both **English and Chinese** receipts, e-fapiao, and bank/Alipay/WeChat statements. The `subvault` CLI and static `web/` demo are in English.
 
-> **UI Language Note:** The `subvault-app` graphical workbench UI is currently written in **Simplified Chinese** and parses both **English and Chinese** real-world invoices, receipts, and Alipay/WeChat CSV statements. The `subvault` CLI and static `web/` demo are in English.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/workbench-night.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/workbench-gallery.png">
+    <img alt="SubVault local workbench overview" src="./docs/screenshots/workbench-gallery.png" width="100%">
+  </picture>
+  <sub>Local encrypted workbench (<code>subvault-app</code>) with unified base-currency burn, proactive renewal &amp; promo radar, and mixed asset cards · View full size: <a href="./docs/screenshots/workbench-gallery.png">Light</a> · <a href="./docs/screenshots/workbench-night.png">Dark</a></sub>
+</p>
 
----
+## What SubVault Does
 
-## Screenshots
+Typical subscription apps either ask for bank/email OAuth credentials and discard your receipts, or leave you juggling spreadsheets that break on multi-currency bills and short-term discounts. SubVault keeps raw evidence immutable while letting you model how your plans actually renew.
 
-### Local Encrypted Workbench (`subvault-app`) — Light & Dark Overview
-*Multi-currency recurring equivalents kept strictly separated by currency, price-drift & warranty/reimbursement radar, perpetual license key vaulting (masked on screen, encrypted at rest, omitted from CSV), and daily hardware cost tracking.*
+### 1. Evidence Custody Separated from Subscription Plans
+Raw PDFs, emails, statements, and screenshots live untouched in content-addressed storage (`objects/obj_<id>`), verified by SHA-256 and encrypted with `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` in Format 6 passphrase vaults. Re-importing renamed duplicates reuses the existing object via keyed HMAC-SHA256 without doubling spend or overwriting edits.
 
-![SubVault Local Workbench Light Overview](./docs/screenshots/workbench-gallery.png)
+Subscription plans sit in their own encrypted tables (`subscriptions` and `subscription_price_phases`), linked to their supporting receipts:
+- **Real cadences & renewal control:** Weekly, monthly, quarterly, semi-annual, yearly, biennial, or custom (`every N days/weeks/months/years`), with explicit `auto_renew` vs. prepaid passes, personal share splits for shared plans, commitment dates, and one-click `pause` / `cancel` controls.
+- **Phased promo & trial pricing:** Model introductory deals (for example, 3 months at ¥15/mo stepping up to ¥45/mo) or free trials. SubVault projects exact future 12-month cashflow, flags step-up dates on the calendar, suppresses false price-hike alerts on planned transitions, and still catches unexpected hikes or undeclared `$0` trial conversions.
+- **Proactive Radar:** Surfaces 7-day trial expirations, 14-day promo price step-ups, 7-day upcoming renewals, unexpected price hikes, hardware warranties, pending reimbursements, and real SHA-256 integrity failures.
 
-![SubVault Local Workbench Dark Overview](./docs/screenshots/workbench-night.png)
+### 2. Unified Currency Analytics Without Altering Original Receipts
+Every vault stores its own encrypted base currency (default `CNY`) and editable offline reference rates across 12 currencies (`CNY`, `USD`, `EUR`, `GBP`, `JPY`, `HKD`, `CAD`, `AUD`, `SGD`, `TWD`, `KRW`, `CHF`). Overview totals, Calendar projections, subscription-scoped Insights (with an "exclude reimbursed" toggle so one-off hardware purchases do not distort recurring trends), and the 12-month Cancellation Simulator normalize into one readable headline with an expandable original-currency breakdown. Raw receipts in the Evidence Drawer and every exported file always stay in exact original currencies.
 
-### Evidence Drawer & Original PDF Verification
-*Inspect preserved original PDFs, sandboxed static HTML emails, and receipt images alongside their SHA-256 hashes, import occurrence history, append-only human edits, and one-click PII redaction.*
+### 3. Local Multi-Format Parsing & Read-Only Multi-Mailbox IMAP
+Pure-Rust static extractors run locally with bounded memory and no embedded browser or JavaScript engine:
+- **Documents & emails:** Bilingual PDF invoices (`/ObjStm`, PNG/TIFF predictors, `/ToUnicode` Chinese CMaps, Form XObjects, UTF-16BE), Chinese electronic invoices (数电票 `.xml`), HTML5-resilient static email receipts (`UTF-8` / `GB18030` / `UTF-16`), and `.eml` / `.mhtml` packages.
+- **Statements:** Structural `.csv` and `.xlsx` statement parser for Alipay, WeChat Pay, PayPal, Stripe, and global bank/card exports, promoting selected rows into ledger items without adopting refunds or closed orders as paid spend.
+- **Optional multi-mailbox IMAP sync:** Connect personal and work mailboxes directly from your machine using app passwords. The client is protocol-level read-only (`EXAMINE` and `BODY.PEEK[...]` only, `rustls` TLS, HTTP `CONNECT` and SOCKS5/SOCKS5h proxy support, 8 MiB per-message cap) and ships with 10 provider presets (Gmail, QQ Mail, 163, 126, iCloud, Tencent Exmail, Ali Exmail, Fastmail, Custom IMAP, plus OAuth2 guidance for Outlook/M365), sequential batch sync across mailboxes, automatic PDF attachment extraction, and CLI `subvault sync-mail --all`.
 
-![SubVault Evidence Drawer and PDF Verification](./docs/screenshots/workbench-drawer.png)
+### 4. Verifiable Offline Exit, PII Redaction & Native Windows App
+Run the single-binary `subvault-app` browser workbench on `127.0.0.1`, or build the single-file native Windows WebView2 app (`desktop/`, `SubVault.exe`). Export formula-safe Excel `.csv` ledgers or self-contained `.zip`/directory exit packs (`records.json`, `facts.csv`, `manifest.json`, `originals/`) that anyone can verify offline via `subvault verify-package`. When a receipt layout fails to parse, `subvault redact` strips personal identifiers locally before you share a template.
 
-### Category Analytics, Vendor Portfolio & Cancellation Simulator
-*Per-currency category breakdowns, monthly spend trend, account separation, per-vendor cumulative history, and an offline "what-if" cancellation simulator that never mutates the ledger.*
+## Inside the Workbench
 
-![SubVault Insights and Simulator](./docs/screenshots/workbench-insights.png)
+<table>
+  <tr>
+    <td width="50%">
+      <a href="./docs/screenshots/workbench-calendar.png"><img src="./docs/screenshots/workbench-calendar.png" alt="Phased renewal calendar with price step-up marker" width="100%"></a>
+      <br><strong>Phased Renewal Calendar</strong> — Monthly billing timeline projecting promo-to-regular step-ups (<code>↑ ¥45.00</code>) with a normalized base-currency footer.
+    </td>
+    <td width="50%">
+      <a href="./docs/screenshots/workbench-insights.png"><img src="./docs/screenshots/workbench-insights.png" alt="Subscription-scoped unified currency insights" width="100%"></a>
+      <br><strong>Scoped Insights &amp; Cancellation Simulator</strong> — Subscription-focused charts undistorted by hardware purchases, plus true 12-month phased savings estimates.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <a href="./docs/screenshots/workbench-drawer.png"><img src="./docs/screenshots/workbench-drawer.png" alt="Evidence drawer with inline PDF preview and SHA-256 check" width="100%"></a>
+      <br><strong>Evidence Drawer &amp; Original Custody</strong> — Inline PDF, HTML, and image verification with SHA-256 status, optional invoice coverage period, and append-only revision history.
+    </td>
+    <td width="50%">
+      <a href="./docs/screenshots/workbench-mail.png"><img src="./docs/screenshots/workbench-mail.png" alt="Multi-mailbox read-only IMAP sync" width="100%"></a>
+      <br><strong>Multi-Mailbox Read-Only IMAP</strong> — Configure personal and work mailboxes with default labels, preview matches, extract PDF attachments, and batch-sync in one pass.
+    </td>
+  </tr>
+</table>
 
-### Pure-Static Web Demo (`web/`)
-*Zero-backend browser demo running the synthetic T0 corpus with real SHA-256 deduplication and conflict auditing.*
+<details>
+<summary>Pure-Static Browser Demo Screenshots (<code>web/</code>, synthetic T0 corpus)</summary>
 
-![SubVault Web Demo Overview](./docs/screenshots/ledger-overview.png)
+<table>
+  <tr>
+    <td width="50%">
+      <a href="./docs/screenshots/ledger-overview.png"><img src="./docs/screenshots/ledger-overview.png" alt="Static Web Demo ledger overview" width="100%"></a>
+      <br><strong>In-Browser Ledger &amp; PDF Hashing</strong>
+    </td>
+    <td width="50%">
+      <a href="./docs/screenshots/dedup-and-audit.png"><img src="./docs/screenshots/dedup-and-audit.png" alt="Static Web Demo dedup and conflict audit" width="100%"></a>
+      <br><strong>SHA-256 Dedup &amp; Conflict Audit</strong>
+    </td>
+  </tr>
+</table>
 
-![SubVault Web Demo Dedup and Conflict Audit](./docs/screenshots/dedup-and-audit.png)
-
----
-
-## Why SubVault?
-
-Most subscription trackers force an uncomfortable trade-off:
-- **Bank and inbox scrapers** require banking credentials or email OAuth, discard original PDF/HTML receipts, merge personal and work accounts under the same merchant, and fabricate "Active" or "Expired" states.
-- **Manual folders and spreadsheets** duplicate records whenever you re-import a directory and overwrite prior edits.
-
-SubVault is built around **evidence-first local custody**:
-1. **Immutable Original Custody:** Raw file bytes are stored untouched under `objects/obj_<id>` (chunk-encrypted with XChaCha20-Poly1305 in passphrase vaults) and checked against SHA-256. Filenames and folder paths are never identity.
-2. **Byte-Identical Deduplication:** Re-importing renamed or repeated files reuses the stored object via keyed HMAC-SHA256 (or SHA-256 in OS-disk mode) and appends a new `occ_*` occurrence without duplicating spend or overwriting human edits.
-3. **Epistemic Honesty:** Amounts parsed from receipts stay explicitly marked `payment_verified=false`; past service periods never fabricate an "Expired" or "Cancelled" state; refunds, credit notes, and unpaid order totals are never adopted as paid spend; masked accounts stay unassigned until you confirm them.
-4. **Append-Only Human Decisions:** `correct`, `undo`, and `record-fact` append auditable revisions in SQLite while keeping original bytes untouched.
-5. **Verifiable Offline Exit:** Export a self-contained exit pack (`records.json`, `facts.csv`, `manifest.json`, `originals/`) or an Excel UTF-8 BOM ledger CSV at any time, and verify every original independently via `subvault verify-package` — zero lock-in.
-
----
+</details>
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Inputs["Local Evidence Inputs (No Bank / No Inbox OAuth)"]
-        I1["PDF Invoices (EN / ZH UTF-16BE / ObjStm / ToUnicode)"]
-        I2["Static HTML Email Receipts (UTF-8 / GB18030 / UTF-16)"]
-        I3["Alipay GBK & WeChat UTF-8 CSV Statements"]
-        I4["Receipt Screenshots & Manual Entries"]
+    subgraph Inputs["Local Inputs"]
+        I1["PDF & E-Fapiao XML"]
+        I2["HTML, EML & MHTML Receipts"]
+        I3["CSV & XLSX Statements"]
+        I4["Read-Only IMAP (EXAMINE / PEEK)"]
+        I5["Screenshots & Manual Plans"]
     end
 
-    subgraph Core["SubVault Rust Core (src/)"]
-        L["Single-Writer Lock<br/>flock (Linux) / LockFileEx (Windows) + CommandId Journal"]
+    subgraph Core["Rust Vault Core (src/)"]
+        L["Single-Writer Lock<br/>flock / LockFileEx + Journal"]
         C["Format 6 Envelope Crypto<br/>Argon2id + HKDF-SHA256 + XChaCha20-Poly1305"]
-        O["Content-Addressed Object Store<br/>objects/obj_* (SHA-256 / Keyed HMAC Dedup)"]
-        E["Pure-Rust Static Extractors<br/>PDF / HTML / CSV / Text (Bounded Memory, Zero JS)"]
-        D["SQLite 3.46 WAL Ledger<br/>sources · occurrences · facts · decisions · annotations"]
+        O["Content-Addressed Store<br/>objects/obj_* (SHA-256 / HMAC Dedup)"]
+        E["Pure-Rust Static Extractors<br/>PDF / XML / HTML DOM / MIME / CSV / XLSX"]
+        D["SQLite 3.46 WAL Ledger<br/>sources · facts · decisions · subscriptions · prefs"]
     end
 
-    subgraph Surfaces["Local Human & Verifiable Outputs"]
-        A["Local Graphical Workbench (subvault-app)<br/>127.0.0.1 + 256-bit Session Token + Strict CSP"]
-        X["Verifiable Offline Exit & Review<br/>subvault export · verify-package · review · redact"]
-        W["Pure-Static Web Demo (web/)<br/>Synthetic Corpus · In-Browser SHA-256 · ZIP Export"]
+    subgraph Surfaces["Local Interfaces & Exit"]
+        A["subvault-app + Windows WebView2 (desktop/)<br/>127.0.0.1 + 256-bit Token + Strict CSP"]
+        X["CLI & Offline Exit<br/>export · verify-package · review · redact · sync-mail"]
+        W["Static Web Demo (web/)<br/>Synthetic Corpus · In-Browser SHA-256 & ZIP"]
     end
 
-    Inputs --> L
-    L --> C --> O
+    Inputs --> L --> C --> O
     C --> D
     O --> E --> D
     D --> A
     D --> X
-    Inputs -. "Synthetic browser mirror" .-> W
+    Inputs -. "Synthetic mirror" .-> W
 ```
-
----
 
 ## Quick Start
 
-### 1. Launch the Local Graphical Workbench (`subvault-app`, Recommended)
-Build from source with `cargo build --release --locked` or unpack a portable release bundle, then run:
+### 1. Run the Local Workbench (`subvault-app`)
+Download a portable archive from **[Releases](https://github.com/Yanagi42/SubVault/releases)** or build from source (`cargo build --release --locked`), then launch:
 - **Windows:** double-click `subvault-app.exe` (or run `.\target\release\subvault-app.exe`)
 - **Linux:** `./subvault-app` (or `./target/release/subvault-app`)
 - **Via CLI:** `subvault app`
 
-What works locally with zero cloud dependency:
-- Initialize or unlock a **Format 6** vault with application-layer AEAD encryption (`Argon2id` + `XChaCha20-Poly1305` + offline `SVRK-...` recovery key) or OS full-disk encryption mode.
-- Drag and drop individual files or entire folders of **PDF invoices** (supporting `/ObjStm`, PNG predictors, `/ToUnicode` Chinese CMaps, Form XObjects, and UTF-16BE), **styled HTML receipts** (UTF-8 / GB18030 / UTF-16), **Alipay / WeChat CSV statements**, or **receipt images** (`.png` / `.jpg` / `.webp`).
-- Load the built-in **Demo Pack** (sample e-fapiao PDFs, HTML receipts, Alipay CSV, receipt screenshot, license key, hardware warranty, and reimbursable invoice) and clear it in one click without touching real data.
-- Inspect originals inline, resolve missing/conflicting amounts in Quick Triage, generate PII-redacted templates via `subvault redact`, and export Excel CSVs or SHA-256 verifiable `.zip` / directory exit packs.
+Inside the workbench you can create an encrypted Format 6 vault (with an offline `SVRK-...` recovery key) or an OS-disk-encrypted vault, load the built-in **Demo Pack** to explore and clear it in one click, drop folders of receipts or statements, connect read-only IMAP mailboxes, and export verifiable backups.
 
-### 2. Try the Static Web Demo (Synthetic Corpus Only)
-Open **[https://yanagi42.github.io/SubVault/](https://yanagi42.github.io/SubVault/)** to explore the 12-file synthetic corpus directly in your browser:
-- Import renamed duplicate copies to test byte-identical SHA-256 reuse.
-- Inspect raw bytes, run inline `Correct Amount` / `Undo`, or open a native CLI export directory with `Open Native Export`.
-- Download a verifiable `.zip` offline exit bundle directly from the browser.
-
-### 3. Build & Run Portable Release Bundles
-
-**Windows (`x86_64`):**
+### 2. Build the Native Windows Desktop App (`desktop/`)
+To package the embedded workbench into a single standalone Windows WebView2 executable (`dist\SubVault.exe`) and run its headless self-test:
 ```powershell
-pwsh -File scripts/package-release-windows.ps1
-# Produces dist\subvault-v0.1.0-windows-x86_64.zip and dist\SHA256SUMS-windows.txt
+pwsh -File scripts/package-desktop-windows.ps1
+# Pass -InstallToDesktop to also copy SubVault.exe to your Desktop
 ```
-Unzip the bundle and double-click `subvault-app.exe` (or run `.\run-demo.ps1 -Mode cli` / `.\run-demo.ps1 -Mode web`).
 
-**Linux (`x86_64`):**
-```bash
-bash scripts/package-release.sh
-(cd dist && sha256sum -c SHA256SUMS.txt)
-unzip dist/subvault-v0.1.0-linux-x86_64.zip
-cd subvault-v0.1.0-linux-x86_64
-./subvault-app         # Launch local graphical workbench
-./run-demo.sh cli      # End-to-end CLI PDF + dedup + HTML + export + verify-package walkthrough
-./run-demo.sh web      # Serve pure-static Web Demo at http://127.0.0.1:4173
-```
+### 3. Try the Static Web Demo (Zero Install)
+Open **[https://yanagi42.github.io/SubVault/](https://yanagi42.github.io/SubVault/)** to test SHA-256 duplicate detection, inline `correct`/`undo`, native CLI export verification (`Open Native Export`), and browser `.zip` exit downloads against the 12-file synthetic corpus.
 
 ### 4. Build & Test from Source
 
-**Prerequisites:** Rust `1.88+`, Python `3`, Node.js `20+` (for Web Demo & interop tests), and on Linux `sqlite3` + `gcc`.
+**Prerequisites:** Rust `1.88+`, Python `3`, Node.js `20+` (for Web Demo & interop tests), and `sqlite3` + `gcc` on Linux.
 
 **Linux:**
 ```bash
@@ -154,91 +161,70 @@ node --check app/app.js && node scripts/test-web.mjs
 python synthetic/generate_corpus.py --check
 $env:SUBVAULT_GIT_SHA = (git rev-parse HEAD)
 cargo build --release --locked
-cargo test --locked --lib --test windows_native --test format6_crypto --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+cargo test --locked --lib --test windows_native --test format6_crypto --test mail_sync_e2e --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
 node --check app/app.js; node scripts/test-web.mjs
 ```
 
-### 5. Native CLI Walkthrough (Format 6 Encrypted Vault + Redacted Template + Verifiable Exit)
+**Portable Release Bundles:**
+```bash
+# Linux x86_64
+bash scripts/package-release.sh
+
+# Windows x86_64 (pwsh)
+pwsh -File scripts/package-release-windows.ps1
+```
+
+### 5. Native CLI Walkthrough
 
 ```bash
-# 1. Initialize an isolated Format 6 real-data vault with application-layer AEAD encryption
-#    (raw secrets are never accepted as CLI flags; use --passphrase-file, --passphrase-stdin, or SUBVAULT_PASSPHRASE_FILE)
+# 1. Initialize an encrypted Format 6 vault (secrets are accepted via file/stdin/env, never raw flags)
 ./target/release/subvault init \
-  --vault /tmp/my-real-vault \
-  --format 6 \
-  --protection passphrase \
-  --passphrase-file ./passphrase.txt \
-  --recovery-key-out /tmp/recovery-key.txt
+  --vault /tmp/my-vault --format 6 --protection passphrase \
+  --passphrase-file ./passphrase.txt --recovery-key-out /tmp/recovery-key.txt
 
-# 2. Preserve & extract a static text-PDF receipt (or `html`, `csv`, `fragment`)
+# 2. Import receipts or statements (`pdf`, `html`, `csv`, `xlsx`, or `sync-mail --all`)
 ./target/release/subvault pdf \
-  --vault /tmp/my-real-vault \
-  --command-id cmd-pdf-1 \
+  --vault /tmp/my-vault --command-id cmd-pdf-1 \
   --source ./synthetic/corpus/originals/v-2026-09-receipt.pdf \
   --passphrase-file ./passphrase.txt
 
-# 3. Export a SHA-256 verifiable offline exit package (explicit plaintext ack required for encrypted vaults)
+# 3. Export a SHA-256 verifiable offline exit pack and verify it independently
 ./target/release/subvault export \
-  --vault /tmp/my-real-vault \
-  --out /tmp/my-export-pack \
-  --acknowledge-plaintext yes \
-  --passphrase-file ./passphrase.txt
+  --vault /tmp/my-vault --out /tmp/my-export-pack \
+  --acknowledge-plaintext yes --passphrase-file ./passphrase.txt
+./target/release/subvault verify-package --package /tmp/my-export-pack
 
-# 4. Independently verify the exported package without needing the live vault
-./target/release/subvault verify-package \
-  --package /tmp/my-export-pack
-
-# 5. Generate a lock-consistent plain-text review sheet linked to verified originals
-./target/release/subvault review \
-  --vault /tmp/my-real-vault \
-  --out /tmp/review.txt \
-  --package /tmp/my-export-pack \
-  --passphrase-file ./passphrase.txt
-
-# 6. Export a PII-redacted text template before reporting a broken bill layout
-./target/release/subvault redact \
-  --vault /tmp/my-real-vault \
-  --source-id <src_id> \
-  --out /tmp/redacted-template.txt \
-  --redact-term "MyName" \
-  --passphrase-file ./passphrase.txt
+# 4. Generate a lock-consistent review sheet or strip PII from a receipt template
+./target/release/subvault review --vault /tmp/my-vault --out /tmp/review.txt \
+  --package /tmp/my-export-pack --passphrase-file ./passphrase.txt
+./target/release/subvault redact --vault /tmp/my-vault --source-id <src_id> \
+  --out /tmp/redacted.txt --redact-term "MyName" --passphrase-file ./passphrase.txt
 ```
 
-*(Prefer OS full-disk encryption instead of application-layer AEAD? Initialize with `--format 6 --protection os-disk`. Synthetic test vaults Formats 1–5 remain strictly isolated with `SYNTHETIC_ONLY`.)*
-
----
+*(Prefer OS full-disk encryption? Use `--format 6 --protection os-disk`. Run `subvault mail-accounts` and `subvault sync-mail --all` to inspect or sync saved IMAP accounts from the CLI.)*
 
 ## Repository Layout
 
 | Path | Purpose |
 | --- | --- |
-| `src/` | Rust preservation engine, SQLite WAL store, Format 6 envelope crypto (`Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305`), pure-Rust PDF/HTML/CSV/text extractors, append-only decision chain, offline exit exporter, standalone `verify-package`, review sheet renderer, `redact` sanitizer, and loopback `subvault-app` HTTP server |
-| `app/` | Embedded local graphical workbench frontend (`index.html`, `styles.css`, `app.js`) served exclusively on `127.0.0.1` by `subvault-app` |
-| `tests/` | 26 integration and backward-compatibility suites (Format 1–6 isolation, AEAD zero-plaintext & tamper proofs, bilingual real bills, workbench E2E security & workflow, PII redaction, PDF/HTML extraction, crash/fault hooks, Linux `renameat2(RENAME_NOREPLACE)`, and Windows `LockFileEx`/`FileIdInfo`/junctions) |
-| `web/` | Zero-dependency, subpath-safe pure-static Web Demo (`index.html`, `app.js`, `engine.js`, `demo-data.js`, `pdf.js`, `zip.js`, `styles.css`) |
-| `synthetic/` | Deterministic T0 corpus generator and byte/logical test fixtures |
-| `scripts/` | Portable release packagers (`package-release.sh`, `package-release-windows.ps1`), Web Demo & CLI-interop test runner (`test-web.mjs`), screenshot capture helper (`capture-screenshots.py`), and T1 evidence script |
-| `.github/` | Linux + Windows CI (`ci.yml`), manual GitHub Pages deploy (`pages.yml`), release workflow (`release.yml`), and issue templates |
-| `docs/` | High-DPI workbench & Web Demo screenshots (`docs/screenshots/`), release roadmap (`docs/ROADMAP.md`), and frozen Format 1–4 Linux preservation spec (`docs/SPEC-zh.md`) |
+| `src/` | Rust vault core: SQLite WAL store, Format 6 AEAD crypto (`crypto.rs`), subscription & phased pricing engine (`subscriptions.rs`), pure-Rust PDF/HTML DOM/MIME/XML/CSV/XLSX extractors, read-only IMAP4rev1 client (`mail_imap.rs`), append-only decision chain, offline exit/verify/review/redact, and loopback `subvault-app` server |
+| `app/` | Embedded local workbench frontend (`index.html`, `styles.css`, `app.js`) served on `127.0.0.1` by `subvault-app` |
+| `desktop/` | Native Windows WebView2 single-file desktop wrapper (`tao` + `wry`, synced titlebar theme, `--self-test`) |
+| `tests/` | 28 integration suites (Format 1–6 isolation, AEAD encryption & tamper tests, multi-account IMAP sync, bilingual bills, workbench E2E, PII redaction, crash/fault hooks, Linux `renameat2`, Windows `LockFileEx`/`FileIdInfo`) |
+| `web/` | Pure-static Web Demo (`index.html`, `app.js`, `engine.js`, `demo-data.js`, `pdf.js`, `zip.js`, `styles.css`) |
+| `synthetic/` | Deterministic T0 corpus generator and verification fixtures |
+| `scripts/` | Portable & desktop packagers (`package-release.sh`, `package-release-windows.ps1`, `package-desktop-windows.ps1`), Web/CLI interop tests (`test-web.mjs`), and screenshot automation |
+| `docs/` | High-DPI screenshots (`docs/screenshots/`), release roadmap (`docs/ROADMAP.md`), and frozen Format 1–4 Linux preservation spec (`docs/SPEC-zh.md`) |
 
----
+## Verified Guarantees & Boundaries (`v0.1.0`)
 
-## Verified Guarantees & Honest Boundaries (`v0.1.0`)
+- **Encryption & Isolation:** Format 6 (`SUBVAULT_VAULT`, `real_data_import=available`) stays strictly isolated from synthetic test Formats 1–5. Passphrase vaults encrypt `objects/`, `staging/`, `journal/`, and sensitive SQLite columns (including plans, preferences, and IMAP credentials) with `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305`, enable `PRAGMA secure_delete = ON`, keep the DEK in `Zeroizing` memory, and build `.zip` exit packs in memory without writing temp plaintext.
+- **Loopback Security:** `subvault-app` binds strictly to `127.0.0.1`, enforces a 256-bit `X-SubVault-Token`, checks `Host`/`Origin`/`Sec-Fetch-Site` and CSP headers, sandboxes HTML receipt previews, and neutralizes Excel CSV formula prefixes.
+- **Cross-Platform Verification:** Tested natively on **Windows 11 NTFS (`x86_64-pc-windows-msvc`)** (153 passing unit & integration tests, `LockFileEx`, 128-bit `FileIdInfo`, atomic `FileRenameInfo`, UNC refusal) and **Linux (`x86_64-unknown-linux-gnu`)** (`flock`, `renameat2(RENAME_NOREPLACE)`, parent fd `fsync`, all 28 integration suites in CI).
+- **Explicit Boundaries in `v0.1.0`:** No bank/card API integration, no OAuth2 inbox connectors (Outlook/M365 accounts that disable app passwords require manual `.eml`/PDF import for now), no OCR on scanned images (preserved intact for Quick Triage manual entry), and no cloud sync server.
 
-- **Real-Data Format 6 & At-Rest Encryption (`src/crypto.rs`, `src/store.rs`):** Dedicated non-synthetic Format 6 (`SUBVAULT_VAULT` banner, `synthetic_only=false`, `real_data_import=available`) isolated from synthetic Formats 1–5. Supports `--protection passphrase` (`Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` across `objects/`, `staging/`, `journal/`, and sensitive SQLite cells, `PRAGMA secure_delete = ON`, keyed `HMAC-SHA256` dedup, offline `SVRK-...` recovery keys, `rotate-passphrase`, `EXIT_AUTH = 22`) or `--protection os-disk`.
-- **Single-Binary Local Workbench (`subvault-app` / `subvault app`):** Loopback `127.0.0.1` only, 256-bit session token via `X-SubVault-Token`, strict `Host`/`Origin`/`Sec-Fetch-Site` and CSP guards, serialized per-vault locking, in-memory `Zeroizing` DEK, zero temporary plaintext on `.zip` exports, and Excel CSV formula neutralization.
-- **Cross-Platform Preservation:** Verified on **Windows 11 NTFS (`x86_64-pc-windows-msvc`)** (`CreateFileW` + `LockFileEx`, 128-bit `FileIdInfo`, atomic `FileRenameInfo` no-replace, UNC/network-share refusal; 85 unit & integration tests passing natively on Windows) and **Linux (`x86_64-unknown-linux-gnu`)** (`flock`, `renameat2(RENAME_NOREPLACE)`, parent fd `fsync`, full 26 integration suites in CI).
-- **Explicit Non-Goals in `v0.1.0`:** No bank/card API syncing, no email OAuth scraping, no OCR on scanned images (preserved intact for Quick Triage manual entry), no cloud sync, and no guessed subscription renewal states beyond what source documents actually record.
-
-For the frozen Format 1–4 Linux preservation core contract (exit codes `0`–`21` and crash/recovery semantics), see [`docs/SPEC-zh.md`](./docs/SPEC-zh.md); Format 5–6 (PDF, AEAD encryption, `EXIT_AUTH = 22`, Windows, and `subvault-app`) are summarized in [`docs/ROADMAP.md`](./docs/ROADMAP.md).
-
----
+See [`docs/SPEC-zh.md`](./docs/SPEC-zh.md) for the frozen Format 1–4 preservation contract (exit codes `0`–`21`) and [`docs/ROADMAP.md`](./docs/ROADMAP.md) for Formats 5–6 (`EXIT_AUTH = 22`), Windows support, and workbench milestones.
 
 ## License
 
-Dual-licensed under either of:
-
-- **MIT License** ([`LICENSE-MIT`](./LICENSE-MIT))
-- **Apache License, Version 2.0** ([`LICENSE-APACHE`](./LICENSE-APACHE))
-
-at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in SubVault by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Dual-licensed under either the **MIT License** ([`LICENSE-MIT`](./LICENSE-MIT)) or **Apache License, Version 2.0** ([`LICENSE-APACHE`](./LICENSE-APACHE)), at your option. Contributions intentionally submitted for inclusion in SubVault are dual-licensed under the same terms.

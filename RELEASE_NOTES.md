@@ -1,23 +1,27 @@
 # SubVault v0.1.0 Release Notes
 
-First public local-first release of SubVault — encrypted Format 6 vault core, bilingual real-world bill extraction, and the single-binary `subvault-app` graphical workbench, verified across Windows and Linux.
+First public local-first release of SubVault: an encrypted Format 6 vault core, bilingual static bill & statement extractors, first-class subscription plans with phased promo/trial pricing, optional read-only multi-mailbox IMAP sync, the single-binary `subvault-app` local workbench, and a native Windows WebView2 desktop shell.
 
 ## Highlights
 
-1. **Zero-Install Local Graphical Workbench (`subvault-app` / `subvault app`)**
-   - Loopback-only (`127.0.0.1`) workspace with 256-bit `X-SubVault-Token` auth, strict `Host`/`Origin`/`Sec-Fetch-Site` and CSP guards, sandboxed HTML preview, and in-memory `Zeroizing` keys. *(UI is currently Simplified Chinese; the `subvault` CLI and static Web Demo are English.)*
-   - Drag and drop files or entire folders of PDF invoices, styled HTML emails, Alipay/WeChat CSV statements, or receipt screenshots; view per-currency spend totals without guessed exchange rates or fabricated Active/Expired states; inspect originals inline; resolve scanned bills in Quick Triage with full undo history; export formula-safe Excel `.csv`, verifiable `.zip` offline exit packs (built 100% in memory), or redacted templates.
+1. **Local Graphical Workbench (`subvault-app` / `subvault app`) & Windows Desktop App (`desktop/`)**
+   - Runs strictly on loopback (`127.0.0.1`) with a 256-bit `X-SubVault-Token`, `Host`/`Origin`/`Sec-Fetch-Site` and CSP guards, sandboxed HTML preview, and in-memory `Zeroizing` keys. *(The graphical UI is Simplified Chinese; the `subvault` CLI and static Web Demo are English.)*
+   - **Evidence vs. Plan Separation:** Raw files stay untouched under SHA-256 custody while user-declared subscription plans track custom cadences (`weekly` through `biennial` and `custom`), auto-renew vs. prepaid passes, multi-phase promo/trial schedules, personal share splits, and one-click pause/cancel lifecycle controls.
+   - **Unified Currency View:** Vault-persisted offline reference FX rates (default `CNY`, editable across 12 currencies) normalize Overview, Calendar, subscription-scoped Insights, and the 12-month phased Cancellation Simulator, while Drawer raw evidence and exports always keep exact original currencies.
+   - **Proactive Radar & Integrity Honesty:** Surfaces 7-day trial expirations, 14-day promo price step-ups, 7-day upcoming renewals, unexpected price hikes, hardware warranties, pending reimbursements, and real SHA-256 `object_intact` failures.
+   - **Native Windows Wrapper:** Build a single-file WebView2 `SubVault.exe` via `scripts/package-desktop-windows.ps1` with synced light/dark titlebars and built-in `--self-test`.
 
-2. **Format 6 Encrypted Vault & Bilingual Extraction Core (`subvault` CLI)**
-   - **At-Rest Encryption:** Format 6 (`subvault init --format 6 --protection passphrase|os-disk`) isolated from disposable synthetic Formats 1–5. `passphrase` mode encrypts objects, staging, journals, and sensitive SQLite columns with `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` (`PRAGMA secure_delete = ON`), includes offline `SVRK-...` recovery keys and `subvault rotate-passphrase`, forbids raw-secret CLI flags, and requires `--acknowledge-plaintext yes` on encrypted `export`.
-   - **Bilingual Static Extraction:** Pure-Rust PDF (`/ObjStm`, PNG predictors, `/ToUnicode` CMaps, Form XObjects, Chinese e-fapiao UTF-16BE), styled/GB18030/UTF-16 HTML (zero JS/network), and RFC 4180 Alipay/WeChat CSV (`subvault csv`) across 12 major currencies (`CNY`, `USD`, `EUR`, `GBP`, `JPY`, `HKD`, `CAD`, `AUD`, `SGD`, `TWD`, `KRW`, `CHF`), plus `subvault annotate` and `subvault record-fact` for manual entries.
-   - **Immutable Custody & Verifiable Exit:** Content-addressed `objects/obj_<id>` storage with SHA-256/HMAC dedup, single-writer locks (`flock` / `LockFileEx`), SQLite 3.46 WAL (`synchronous=FULL`), append-only `correct`/`undo`, local PII sanitizer (`subvault redact`), and standalone `subvault export`, `subvault verify-package`, and `subvault review`.
+2. **Multi-Format Static Extraction & Optional Local Multi-Mailbox IMAP Sync**
+   - **Pure-Rust Local Extractors:** Parse bilingual PDF invoices (`/ObjStm`, PNG predictors, `/ToUnicode` Chinese CMaps, Form XObjects, UTF-16BE), Chinese e-fapiao `.xml`, HTML5-resilient static email receipts (`UTF-8`/`GB18030`/`UTF-16`), `.eml`/`.mhtml` packages, and Alipay, WeChat Pay, PayPal, Stripe, or bank `.csv` / `.xlsx` statements across 12 currencies.
+   - **Multi-Mailbox Read-Only IMAP:** Pull bills directly from your machine using app passwords (`EXAMINE` and `BODY.PEEK[...]` only, `rustls` TLS, HTTP/SOCKS5 proxy support, 8 MiB message cap). Ships with 10 provider presets (Gmail, QQ Mail, 163, 126, iCloud, Tencent Exmail, Ali Exmail, Fastmail, Custom IMAP, plus OAuth2 guidance for Outlook/M365), sequential batch sync across enabled mailboxes, automatic PDF attachment extraction, and CLI `subvault mail-accounts` / `subvault sync-mail --all`.
 
-3. **Pure-Static Web Demo (`web/`)**
-   - Preloaded 12-file synthetic corpus, real binary `.pdf` hashing and deduplication (`web/pdf.js`), in-browser `.zip` exit packs verifiable by `subvault verify-package`, and `Open Native Export` verification of native CLI exports.
+3. **Format 6 Encrypted Vault & Verifiable Offline Exit (`subvault` CLI)**
+   - **At-Rest Encryption:** Format 6 (`subvault init --format 6 --protection passphrase|os-disk`) stays isolated from synthetic Formats 1–5. `passphrase` mode encrypts objects, staging, journals, and sensitive SQLite columns (including plans, preferences, and mailbox credentials) with `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` (`PRAGMA secure_delete = ON`), offline `SVRK-...` recovery keys, and `subvault rotate-passphrase`.
+   - **Verifiable Exit & Redaction:** Export formula-safe Excel `.csv` ledgers, 100% in-memory `.zip` exit packs, or standalone directories verified via `subvault verify-package`, and strip PII before sharing broken bill layouts via `subvault redact`.
 
-4. **Cross-Platform CI & Portable Bundles**
-   - Automated Linux and Windows builds, MSRV check, Web/CLI interop tests, and checksummed portable archives.
+4. **Pure-Static Web Demo (`web/`) & Cross-Platform Verification**
+   - Explore the 12-file synthetic corpus in any browser with real binary `.pdf` hashing (`web/pdf.js`), in-browser `.zip` exit packs (`web/zip.js`), and `Open Native Export` verification against native CLI exports.
+   - Verified across Linux and Windows 11 NTFS (`x86_64-pc-windows-msvc`, 153 passing unit & integration tests, plus 28 total integration suites in CI and automated Playwright verification).
 
 ---
 
@@ -44,4 +48,4 @@ cd subvault-v0.1.0-linux-x86_64
 ```
 
 **Windows:**
-- Verify checksum against `SHA256SUMS.txt`, unzip `subvault-v0.1.0-windows-x86_64.zip`, and double-click `subvault-app.exe` (or run `.\run-demo.ps1 -Mode cli` / `.\run-demo.ps1 -Mode web`).
+- Verify checksum against `SHA256SUMS.txt`, unzip `subvault-v0.1.0-windows-x86_64.zip`, and double-click `subvault-app.exe` (or run `.\run-demo.ps1 -Mode cli` / `.\run-demo.ps1 -Mode web`). To build the standalone single-file WebView2 desktop app from source, run `pwsh -File scripts/package-desktop-windows.ps1`.

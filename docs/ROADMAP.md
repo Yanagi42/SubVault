@@ -1,6 +1,6 @@
 # SubVault Roadmap — Path to `v0.1.0`
 
-SubVault avoids premature version bumps during pre-release development. All five milestones below complete the **`v0.1.0`** local-first release.
+SubVault avoids premature version bumps during pre-release development. The six milestones below complete the **`v0.1.0`** local-first release while preserving the frozen Format 1–4 preservation contract in [`docs/SPEC-zh.md`](./SPEC-zh.md).
 
 ---
 
@@ -26,8 +26,13 @@ SubVault avoids premature version bumps during pre-release development. All five
 - [x] Pure-Rust envelope encryption (`src/crypto.rs`: `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305`) for objects, staging, journals, and sensitive SQLite columns, plus keyed `HMAC-SHA256` dedup, offline `SVRK-...` recovery keys, `subvault rotate-passphrase`, `EXIT_AUTH = 22`, raw-secret CLI refusal, and mandatory `--acknowledge-plaintext yes` on encrypted `export`.
 - [x] Local-only `subvault redact` (`src/redact.rs`) for external files and vault sources with zero-plaintext disk scans and AEAD tamper/swap proofs (`tests/format6_crypto.rs`, `tests/redact.rs`).
 
-### Milestone 5: Single-Binary Local Workbench & Bilingual Bill Engine (`v0.1.0` Ready)
-- [x] Bilingual Format 6 static extraction (`src/pdf_parse.rs`, `src/real_extract.rs`, `src/csv_ingest.rs`): `/ObjStm` + PNG predictors + `/ToUnicode` CMaps + Form XObjects + row-clustered PDFs, 12 currencies, Chinese e-fapiao, styled/GB18030/UTF-16 HTML, and RFC 4180 Alipay/WeChat CSV statements.
-- [x] Encrypted user annotations (`subvault annotate`) and auditable manual entry (`subvault record-fact`, multi-currency `correct`/`undo`) for scanned bills, screenshots, and promoted CSV rows.
-- [x] Single-binary local workbench (`subvault-app` / `subvault app`, `src/workbench.rs`, embedded `app/`): loopback `127.0.0.1` + 256-bit `X-SubVault-Token` + Host/Origin/CSP guards + in-memory `Zeroizing` DEK & `.zip` export, folder drag-and-drop, inline evidence preview, Quick Triage, formula-safe Excel CSV export, WCAG AA themes, and keyboard navigation.
-- [x] Verified natively on Windows 11 NTFS (`x86_64-pc-windows-msvc`, 85 tests) and Linux (`x86_64-unknown-linux-gnu`, full 26 integration suites in CI).
+### Milestone 5: Multi-Format Static Extraction, Local Workbench & Desktop Shell
+- [x] Bilingual Format 6 static extraction (`src/pdf_parse.rs`, `src/html_dom.rs`, `src/mime.rs`, `src/xlsx.rs`, `src/statement.rs`, `src/real_extract.rs`): `/ObjStm` + PNG predictors + `/ToUnicode` CMaps + Form XObjects + row-clustered PDFs, Chinese e-fapiao `.xml`, HTML5-resilient static email receipts (`UTF-8`/`GB18030`/`UTF-16`), `.eml`/`.mhtml` packages, and schema-driven `.csv` / `.xlsx` statements (Alipay, WeChat Pay, global bank/card, PayPal, Stripe) across 12 currencies.
+- [x] Encrypted user annotations (`subvault annotate`), `subvault reextract`, and auditable manual entry (`subvault record-fact`, multi-currency `correct`/`undo`, `clear_period`).
+- [x] Single-binary local workbench (`subvault-app` / `subvault app`, `src/workbench.rs`, embedded `app/`) and standalone Windows WebView2 desktop shell (`desktop/`, `scripts/package-desktop-windows.ps1`) with loopback `127.0.0.1` + 256-bit `X-SubVault-Token` + Host/Origin/CSP guards + in-memory `Zeroizing` DEK & `.zip` export.
+
+### Milestone 6: Subscription Plans, Phased Pricing, Unified Currency Analytics & Multi-Mailbox IMAP (`v0.1.0` Ready)
+- [x] First-class `subscriptions` & `subscription_price_phases` tables (`src/subscriptions.rs`, AEAD-encrypted in Format 6 passphrase mode): custom cadences, auto-renew vs. prepaid passes, trial/promo/regular/scheduled phases, Day-0 & inclusive month-end renewal math, 12-month forward cashflow projection, personal share splits, one-click lifecycle actions, and proactive 7/14-day Radar alerts (`integrity_error`, `trial_expiring`, `promo_stepup`, `upcoming_renewal`).
+- [x] Vault-persisted offline FX & analytics preferences (`GET`/`POST /api/preferences`): normalized primary-currency headlines across Overview, Calendar, subscription-scoped Insights (`排除已报销` filter), and 12-month phased Cancellation Simulator, while preserving exact original currencies in raw evidence and exports.
+- [x] Protocol-level read-only multi-mailbox IMAP sync (`src/mail_imap.rs`, `EXAMINE` + `BODY.PEEK[...]`, `rustls` TLS, HTTP/SOCKS5 proxy, 10 provider presets including honest Outlook/M365 OAuth2 notice, batch sync across mailboxes, 409 duplicate guard, PDF attachment extraction, CLI `mail-accounts` & `sync-mail --all`).
+- [x] Verified natively on Windows 11 NTFS (`x86_64-pc-windows-msvc`, 153 unit & integration tests passing), Linux (`x86_64-unknown-linux-gnu`, 28 integration suites in CI), bidirectional CLI↔Web interop (`scripts/test-web.mjs`), and live Playwright E2E browser walkthroughs.
