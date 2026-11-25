@@ -949,3 +949,235 @@ fn format6_os_disk_e2e_without_passphrase_or_plaintext_ack() {
     assert_eq!(rev["package_associated"], true);
     assert_eq!(rev["originals_verified"], 1);
 }
+
+#[test]
+fn format6_passphrase_encrypts_subscriptions_phases_preferences_and_mail_labels_across_rotation() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use subvault::workbench::{WorkbenchOptions, WorkbenchServer};
+
+    fn http_json(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let payload = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-SubVault-Token: {token}\r\n",
+            addr.port()
+        );
+        if !payload.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        if !payload.is_empty() {
+            stream.write_all(&payload).unwrap();
+        }
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..sep]);
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&raw[sep + 4..]).unwrap();
+        (status, parsed)
+    }
+
+    std::env::set_var("SUBVAULT_NO_RECENT", "1");
+    let tmp = Tmp::new("f6-sub-pref-crypto");
+    let vault = tmp.path.join("crypto-vault");
+
+    let server = WorkbenchServer::start(WorkbenchOptions {
+        port: 0,
+        open_browser: false,
+        initial_vault: None,
+    })
+    .unwrap();
+    let addr = server.addr();
+    let tok = server.token().to_string();
+
+    let (st, init) = http_json(
+        addr,
+        "POST",
+        "/api/vault/init",
+        &tok,
+        Some(serde_json::json!({
+            "path": vault.display().to_string(),
+            "protection": "passphrase",
+            "passphrase": "CryptoPhase1!2026"
+        })),
+    );
+    assert_eq!(st, 200, "{init}");
+
+    // 1. Save preferences with secret reference marker
+    let (st, pref_res) = http_json(
+        addr,
+        "POST",
+        "/api/preferences",
+        &tok,
+        Some(serde_json::json!({
+            "base_currency": "EUR",
+            "fx_rates": { "USD": 7.4123 },
+            "fx_reference_date": "SECRET_FX_REF_2026",
+            "insights_default_scope": "reimbursable"
+        })),
+    );
+    assert_eq!(st, 200, "{pref_res}");
+
+    // 2. Save subscription + 2 price phases with unique secret strings
+    let (st, sub_res) = http_json(
+        addr,
+        "POST",
+        "/api/subscriptions/save",
+        &tok,
+        Some(serde_json::json!({
+            "vendor": "SECRET_VENDOR_ZETA_99",
+            "plan_name": "SECRET_PLAN_OMEGA_77",
+            "account_label": "SECRET_SUB_ACCT_88",
+            "category": "SECRET_CAT_ALPHA",
+            "currency": "USD",
+            "cadence_unit": "month",
+            "cadence_count": 1,
+            "auto_renew": true,
+            "lifecycle_status": "active",
+            "anchor_date": "2026-11-11",
+            "commitment_end_date": "2027-11-11",
+            "personal_share_ratio": 0.5,
+            "notes": "SECRET_SUB_NOTE_CONFIDENTIAL",
+            "phases": [
+                { "phase_kind": "promo", "amount_text": "12.34", "currency": "USD", "cycle_count": 3, "starts_on": "2026-11-11" },
+                { "phase_kind": "regular", "amount_text": "56.78", "currency": "USD" }
+            ]
+        })),
+    );
+    assert_eq!(st, 200, "{sub_res}");
+    let saved_sub_id = sub_res["subscription_id"].as_str().unwrap().to_string();
+
+    // 3. Save mail account with secret default_account_label
+    let (st, mail_res) = http_json(
+        addr,
+        "POST",
+        "/api/mail/accounts/save",
+        &tok,
+        Some(serde_json::json!({
+            "provider": "fastmail",
+            "label": "SECRET_MAIL_LABEL_55",
+            "default_account_label": "SECRET_DEFAULT_ACCT_TAG_99",
+            "enabled": true,
+            "host": "imap.fastmail.example",
+            "port": 993,
+            "username": "secret.fastmail@example.test",
+            "secret": "super-secret-mail-pw-42",
+            "save_secret": true,
+            "mailbox": "INBOX",
+            "default_days": 60,
+            "extract_pdf_attachments": true
+        })),
+    );
+    assert_eq!(st, 200, "{mail_res}");
+
+    // 4. Full on-disk zero-plaintext audit across EVERY file in vault/
+    let mut vault_files = Vec::new();
+    collect_all_files(&vault, &mut vault_files);
+    assert!(!vault_files.is_empty());
+    let needles: &[&[u8]] = &[
+        b"SECRET_FX_REF_2026",
+        b"7.4123",
+        b"SECRET_VENDOR_ZETA_99",
+        b"SECRET_PLAN_OMEGA_77",
+        b"SECRET_SUB_ACCT_88",
+        b"SECRET_CAT_ALPHA",
+        b"SECRET_SUB_NOTE_CONFIDENTIAL",
+        b"12.34",
+        b"56.78",
+        b"2026-11-11",
+        b"2027-11-11",
+        b"SECRET_MAIL_LABEL_55",
+        b"SECRET_DEFAULT_ACCT_TAG_99",
+        b"secret.fastmail@example.test",
+        b"super-secret-mail-pw-42",
+    ];
+    for file in &vault_files {
+        let data = fs::read(file).unwrap();
+        for needle in needles {
+            assert!(
+                !contains_subslice(&data, needle),
+                "PLAINTEXT LEAK: found {:?} in {}",
+                String::from_utf8_lossy(needle),
+                file.display()
+            );
+        }
+    }
+
+    // 5. Rotate passphrase, lock, unlock with new passphrase, and verify everything decrypts cleanly
+    let (st, rot) = http_json(
+        addr,
+        "POST",
+        "/api/vault/rotate-passphrase",
+        &tok,
+        Some(serde_json::json!({
+            "current_passphrase": "CryptoPhase1!2026",
+            "new_passphrase": "CryptoPhase2!2026"
+        })),
+    );
+    assert_eq!(st, 200, "{rot}");
+
+    let (st, _) = http_json(addr, "POST", "/api/vault/lock", &tok, None);
+    assert_eq!(st, 200);
+
+    let (st, unlocked) = http_json(
+        addr,
+        "POST",
+        "/api/vault/unlock",
+        &tok,
+        Some(serde_json::json!({
+            "path": vault.display().to_string(),
+            "passphrase": "CryptoPhase2!2026"
+        })),
+    );
+    assert_eq!(st, 200, "{unlocked}");
+    assert_eq!(unlocked["preferences"]["base_currency"], "EUR");
+    assert_eq!(unlocked["preferences"]["fx_reference_date"], "SECRET_FX_REF_2026");
+    assert_eq!(unlocked["preferences"]["insights_default_scope"], "reimbursable");
+    assert!(
+        (unlocked["preferences"]["fx_rates"]["USD"].as_f64().unwrap() - 7.4123).abs() < 1e-6
+    );
+    let sub = unlocked["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["subscription_id"] == saved_sub_id)
+        .expect("subscription after passphrase rotation");
+    assert_eq!(sub["vendor"], "SECRET_VENDOR_ZETA_99");
+    assert_eq!(sub["plan_name"], "SECRET_PLAN_OMEGA_77");
+    assert_eq!(sub["account_label"], "SECRET_SUB_ACCT_88");
+    assert_eq!(sub["notes"], "SECRET_SUB_NOTE_CONFIDENTIAL");
+    assert_eq!(sub["phases"].as_array().unwrap().len(), 2);
+    assert_eq!(sub["phases"][0]["amount_text"], "12.34");
+    assert_eq!(sub["phases"][1]["amount_text"], "56.78");
+
+    let (st, accs) = http_json(addr, "GET", "/api/mail/accounts", &tok, None);
+    assert_eq!(st, 200, "{accs}");
+    assert_eq!(accs["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        accs["accounts"][0]["default_account_label"],
+        "SECRET_DEFAULT_ACCT_TAG_99"
+    );
+
+    server.stop();
+}

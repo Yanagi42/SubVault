@@ -1352,6 +1352,462 @@ fn workbench_wave5_hardening_regression_guards() {
     server.stop();
 }
 
+#[test]
+fn workbench_1b_2a_4a_subscriptions_phased_pricing_preferences_today_and_integrity() {
+    std::env::set_var("SUBVAULT_NO_RECENT", "1");
+    let tmp = Tmp::new("wave3-1b2a4a");
+    let server = WorkbenchServer::start(WorkbenchOptions {
+        port: 0,
+        open_browser: false,
+        initial_vault: None,
+    })
+    .unwrap();
+    let addr = server.addr();
+    let token = server.token().to_string();
+
+    let vault_dir = tmp.path.join("v6-sub-vault");
+    let (st, init_res) = api_json(
+        addr,
+        "POST",
+        "/api/vault/init",
+        &token,
+        Some(json!({
+            "path": vault_dir.display().to_string(),
+            "protection": "passphrase",
+            "passphrase": "SubVault1B!2026"
+        })),
+    );
+    assert_eq!(st, 200, "{init_res}");
+
+    // 1. 2A + 4A: Vault preferences default, save (returns full workspace snapshot), persist, and reset FX rates
+    let (st, pref_get) = api_json(addr, "GET", "/api/preferences", &token, None);
+    assert_eq!(st, 200, "{pref_get}");
+    assert_eq!(pref_get["preferences"]["base_currency"], "CNY");
+    assert_eq!(
+        pref_get["preferences"]["insights_default_scope"],
+        "subscription"
+    );
+    assert_eq!(pref_get["preferences"]["fx_reference_date"], "2026-11");
+    assert!((pref_get["preferences"]["fx_rates"]["USD"].as_f64().unwrap() - 7.25).abs() < 1e-6);
+
+    let (st, pref_save) = api_json(
+        addr,
+        "POST",
+        "/api/preferences",
+        &token,
+        Some(json!({
+            "base_currency": "USD",
+            "fx_rates": { "USD": 7.35, "EUR": 8.05 },
+            "fx_reference_date": "2026-12",
+            "insights_default_scope": "all",
+            "today": "2026-11-26"
+        })),
+    );
+    assert_eq!(st, 200, "{pref_save}");
+    assert!(pref_save["vault"].is_object(), "POST /api/preferences must return full workspace snapshot: {pref_save}");
+    assert_eq!(pref_save["preferences"]["base_currency"], "USD");
+    assert_eq!(pref_save["preferences"]["insights_default_scope"], "all");
+    assert!((pref_save["preferences"]["fx_rates"]["USD"].as_f64().unwrap() - 7.35).abs() < 1e-6);
+    assert!((pref_save["preferences"]["fx_rates"]["EUR"].as_f64().unwrap() - 8.05).abs() < 1e-6);
+
+    let (st, ws_pref) = api_json(addr, "GET", "/api/workspace?today=2026-11-26", &token, None);
+    assert_eq!(st, 200, "{ws_pref}");
+    assert_eq!(ws_pref["today"], "2026-11-26");
+    assert_eq!(ws_pref["preferences"]["base_currency"], "USD");
+    assert_eq!(ws_pref["preferences"]["insights_default_scope"], "all");
+
+    let (st, pref_reset) = api_json(
+        addr,
+        "POST",
+        "/api/preferences",
+        &token,
+        Some(json!({ "reset_fx_rates": true })),
+    );
+    assert_eq!(st, 200, "{pref_reset}");
+    assert!((pref_reset["preferences"]["fx_rates"]["USD"].as_f64().unwrap() - 7.25).abs() < 1e-6);
+    assert_eq!(pref_reset["preferences"]["base_currency"], "USD");
+
+    // 2. 1B: Manual entry with 3-month promo phase ($9.90 x 3 -> $29.90 regular)
+    let (st, man_promo) = api_json(
+        addr,
+        "POST",
+        "/api/manual-entry",
+        &token,
+        Some(json!({
+            "vendor": "Kestrel AI",
+            "plan_name": "Pro Promo",
+            "account_label": "个人",
+            "billing_cycle": "monthly",
+            "currency": "USD",
+            "amount_text": "9.90",
+            "bill_date": "2026-11-26",
+            "today": "2026-11-26",
+            "phases": [
+                { "phase_kind": "promo", "amount_text": "9.90", "cycle_count": 3 },
+                { "phase_kind": "regular", "amount_text": "29.90" }
+            ]
+        })),
+    );
+    assert_eq!(st, 200, "{man_promo}");
+    let promo_sub_id = man_promo["created_subscription_id"]
+        .as_str()
+        .expect("created_subscription_id")
+        .to_string();
+    let promo_sub = man_promo["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["subscription_id"] == promo_sub_id)
+        .expect("promo subscription");
+    // Day-0 fix: anchor_date == today (2026-11-26) -> next_billing_date is 2026-12-26!
+    assert_eq!(promo_sub["next_billing_date"], "2026-12-26", "{promo_sub}");
+    assert_eq!(promo_sub["monthly_equiv_current_cents"], 990, "{promo_sub}");
+    assert_eq!(promo_sub["monthly_equiv_regular_cents"], 2990, "{promo_sub}");
+    // Next 12 bills from 2026-12-26: 2 remaining promo ($9.90) + 10 regular ($29.90) = $318.80
+    assert_eq!(promo_sub["forward_12m_cents"], 31_880, "{promo_sub}");
+
+    let usd_sum = man_promo["summary_by_currency"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["currency"] == "USD")
+        .unwrap();
+    assert_eq!(usd_sum["monthly_equiv_recurring"], "9.90");
+    assert_eq!(usd_sum["monthly_equiv_regular"], "29.90");
+    assert_eq!(usd_sum["forward_12m_recurring"], "318.80");
+
+    // 3. Proactive radar 6 days before promo step-up (2027-02-20 -> transition on 2027-02-26)
+    let (st, ws_stepup) = api_json(addr, "GET", "/api/workspace?today=2027-02-20", &token, None);
+    assert_eq!(st, 200, "{ws_stepup}");
+    let radar_arr = ws_stepup["asset_radar"].as_array().unwrap();
+    assert!(
+        radar_arr
+            .iter()
+            .any(|r| r["kind"] == "promo_stepup" && r["days_left"] == 6),
+        "expected promo_stepup radar: {radar_arr:?}"
+    );
+    assert!(
+        radar_arr
+            .iter()
+            .any(|r| r["kind"] == "upcoming_renewal"
+                && r["days_left"] == 6
+                && r["amount_text"] == "29.90"),
+        "expected upcoming_renewal radar with regular price 29.90: {radar_arr:?}"
+    );
+
+    // 4. Planned promo -> regular bill at $29.90 on 2027-02-26 MUST NOT false-alarm price_hike!
+    let stepup_html = "<html><body><h1>Kestrel AI Receipt</h1><p>Date paid: 2027-02-26</p><p>Amount paid: $29.90</p></body></html>";
+    let (st, imp_step) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "kestrel-2027-02.html",
+            "content_base64": B64.encode(stepup_html.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_step}");
+    let step_sid = imp_step["result"]["source_id"].as_str().unwrap().to_string();
+    let (st, ws_linked) = api_json(
+        addr,
+        "POST",
+        "/api/sources/save",
+        &token,
+        Some(json!({
+            "source_id": step_sid,
+            "vendor": "Kestrel AI",
+            "plan_name": "Pro Promo",
+            "account_label": "个人",
+            "billing_cycle": "monthly",
+            "bill_date": "2027-02-26",
+            "subscription_id": promo_sub_id,
+            "today": "2027-02-26"
+        })),
+    );
+    assert_eq!(st, 200, "{ws_linked}");
+    assert!(
+        !ws_linked["asset_radar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "price_hike" && r["vendor"] == "Kestrel AI"),
+        "planned promo->regular step-up must NOT trigger false price_hike: {}",
+        ws_linked["asset_radar"]
+    );
+
+    // 5. Free trial ($0.00 -> $19.99) triggers trial_expiring radar 5 days before end
+    let (st, man_trial) = api_json(
+        addr,
+        "POST",
+        "/api/manual-entry",
+        &token,
+        Some(json!({
+            "vendor": "NovaCloud",
+            "billing_cycle": "monthly",
+            "currency": "USD",
+            "amount_text": "0.00",
+            "bill_date": "2026-11-24",
+            "today": "2026-11-26",
+            "phases": [
+                { "phase_kind": "trial", "amount_text": "0.00", "starts_on": "2026-11-24", "ends_on": "2026-12-01" },
+                { "phase_kind": "regular", "amount_text": "19.99", "starts_on": "2026-12-01" }
+            ]
+        })),
+    );
+    assert_eq!(st, 200, "{man_trial}");
+    assert!(
+        man_trial["asset_radar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "trial_expiring" && r["vendor"] == "NovaCloud" && r["days_left"] == 5),
+        "expected trial_expiring radar: {}",
+        man_trial["asset_radar"]
+    );
+
+    // 6. Edit subscription via /api/subscriptions/save (family share 0.5) & pause/cancel via /api/subscriptions/status
+    let (st, sub_edit) = api_json(
+        addr,
+        "POST",
+        "/api/subscriptions/save",
+        &token,
+        Some(json!({
+            "subscription_id": promo_sub_id,
+            "vendor": "Kestrel AI",
+            "plan_name": "Pro Family Split",
+            "account_label": "家庭组",
+            "currency": "USD",
+            "cadence_unit": "month",
+            "cadence_count": 1,
+            "personal_share_ratio": 0.5,
+            "today": "2026-11-26"
+        })),
+    );
+    assert_eq!(st, 200, "{sub_edit}");
+    let edited_promo = sub_edit["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["subscription_id"] == promo_sub_id)
+        .unwrap();
+    assert_eq!(edited_promo["monthly_equiv_current_cents"], 495);
+    assert_eq!(edited_promo["monthly_equiv_regular_cents"], 1495);
+
+    let (st, sub_cancel) = api_json(
+        addr,
+        "POST",
+        "/api/subscriptions/status",
+        &token,
+        Some(json!({
+            "subscription_id": promo_sub_id,
+            "lifecycle_status": "cancelled",
+            "today": "2026-11-26"
+        })),
+    );
+    assert_eq!(st, 200, "{sub_cancel}");
+    let cancelled_promo = sub_cancel["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["subscription_id"] == promo_sub_id)
+        .unwrap();
+    assert_eq!(cancelled_promo["lifecycle_status"], "cancelled");
+    assert_eq!(cancelled_promo["monthly_equiv_current_cents"], 0);
+    assert_eq!(cancelled_promo["forward_12m_cents"], 0);
+    assert!(cancelled_promo["next_billing_date"].is_null());
+
+    // 7. Unexpected $0 trial conversion alerts price_hike AND is_addon_or_prorated bill is excluded
+    let (st, t0) = api_json(
+        addr,
+        "POST",
+        "/api/manual-entry",
+        &token,
+        Some(json!({
+            "vendor": "TrialTrap",
+            "billing_cycle": "monthly",
+            "currency": "CNY",
+            "amount_text": "0.00",
+            "bill_date": "2026-10-01",
+            "asset_kind": "general"
+        })),
+    );
+    assert_eq!(st, 200, "{t0}");
+    let (st, t1) = api_json(
+        addr,
+        "POST",
+        "/api/manual-entry",
+        &token,
+        Some(json!({
+            "vendor": "TrialTrap",
+            "billing_cycle": "monthly",
+            "currency": "CNY",
+            "amount_text": "49.00",
+            "bill_date": "2026-11-01",
+            "asset_kind": "general"
+        })),
+    );
+    assert_eq!(st, 200, "{t1}");
+    assert!(
+        t1["asset_radar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "price_hike"
+                && r["vendor"] == "TrialTrap"
+                && r["trial_conversion"] == true),
+        "unexpected $0->paid conversion must trigger price_hike: {}",
+        t1["asset_radar"]
+    );
+
+    let (st, t_addon) = api_json(
+        addr,
+        "POST",
+        "/api/manual-entry",
+        &token,
+        Some(json!({
+            "vendor": "TrialTrap",
+            "billing_cycle": "monthly",
+            "currency": "CNY",
+            "amount_text": "199.00",
+            "bill_date": "2026-11-15",
+            "asset_kind": "general"
+        })),
+    );
+    assert_eq!(st, 200, "{t_addon}");
+    let addon_sid = t_addon["created_source_id"].as_str().unwrap().to_string();
+    let (st, ws_addon) = api_json(
+        addr,
+        "POST",
+        "/api/sources/save",
+        &token,
+        Some(json!({
+            "source_id": addon_sid,
+            "is_addon_or_prorated": true,
+            "today": "2026-11-26"
+        })),
+    );
+    assert_eq!(st, 200, "{ws_addon}");
+    let cny_sum = ws_addon["summary_by_currency"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["currency"] == "CNY")
+        .unwrap();
+    assert_eq!(
+        cny_sum["monthly_equiv_recurring"], "49.00",
+        "addon bill must not distort base recurring monthly rate: {cny_sum}"
+    );
+
+    // 8. Auditable clear_period: true + export verify_package passes check_chains
+    let per_html = "<html><body><h1>ClearPeriod Test</h1><p>Amount paid: $15.00</p><p>Service period: 2026-10-01 through 2026-10-31</p></body></html>";
+    let (st, imp_per) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "period-clear.html",
+            "content_base64": B64.encode(per_html.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_per}");
+    let per_sid = imp_per["result"]["source_id"].as_str().unwrap().to_string();
+    let (st, ws_clr) = api_json(
+        addr,
+        "POST",
+        "/api/sources/save",
+        &token,
+        Some(json!({
+            "source_id": per_sid,
+            "clear_period": true
+        })),
+    );
+    assert_eq!(st, 200, "{ws_clr}");
+    let clr_item = ws_clr["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["source_id"] == per_sid)
+        .unwrap();
+    assert!(clr_item["period_fact"]["value"]["period_start"].is_null());
+    assert!(clr_item["period_fact"]["value"]["period_end"].is_null());
+
+    let pkg_out = tmp.path.join("clear-period-exit-pkg");
+    let (st, exp_res) = api_json(
+        addr,
+        "POST",
+        "/api/export/package",
+        &token,
+        Some(json!({
+            "out_dir": pkg_out.display().to_string(),
+            "acknowledge_plaintext": true
+        })),
+    );
+    assert_eq!(st, 200, "{exp_res}");
+    assert_eq!(
+        exp_res["verified"], true,
+        "export after clear_period must verify cleanly: {exp_res}"
+    );
+
+    // 9. Local ?today= controls warranty cutoff AND object corruption surfaces corrupted_count + integrity_error
+    let (st, hw_res) = api_json(
+        addr,
+        "POST",
+        "/api/manual-entry",
+        &token,
+        Some(json!({
+            "vendor": "ThinkPad X1",
+            "billing_cycle": "one_time",
+            "asset_kind": "hardware",
+            "currency": "CNY",
+            "amount_text": "8999.00",
+            "bill_date": "2026-01-10",
+            "warranty_end": "2027-01-10",
+            "today": "2027-01-01"
+        })),
+    );
+    assert_eq!(st, 200, "{hw_res}");
+    assert!(
+        hw_res["asset_radar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "warranty_expiring" && r["days_left"] == 9),
+        "{}",
+        hw_res["asset_radar"]
+    );
+    let (st, ws_past) = api_json(addr, "GET", "/api/workspace?today=2027-01-20", &token, None);
+    assert_eq!(st, 200, "{ws_past}");
+    assert!(
+        !ws_past["asset_radar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "warranty_expiring"),
+        "expired warranty must not appear on later ?today="
+    );
+
+    // Corrupt one object file on disk -> verify=1 reports corrupted_count == 1 & integrity_error radar
+    let obj_id = clr_item["object_id"].as_str().unwrap();
+    let obj_path = vault_dir.join("objects").join(obj_id);
+    fs::remove_file(&obj_path).expect("remove object to simulate corruption");
+    let (st, ws_corrupt) = api_json(
+        addr,
+        "GET",
+        "/api/workspace?verify=1&today=2026-11-26",
+        &token,
+        None,
+    );
+    assert_eq!(st, 200, "{ws_corrupt}");
+    assert_eq!(ws_corrupt["vault"]["corrupted_count"], 1, "{ws_corrupt}");
+    assert_eq!(ws_corrupt["asset_radar"][0]["kind"], "integrity_error");
+    assert_eq!(ws_corrupt["asset_radar"][0]["severity"], "danger");
+    assert_eq!(ws_corrupt["asset_radar"][0]["corrupted_count"], 1);
+
+    server.stop();
+}
+
 fn extract_store_zip(bytes: &[u8], out_dir: &std::path::Path) {
     let mut pos = 0usize;
     while pos + 30 <= bytes.len() {
