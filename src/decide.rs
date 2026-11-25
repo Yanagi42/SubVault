@@ -1007,6 +1007,144 @@ fn record_manual_inner(req: ManualFactRequest) -> Result<Value, Fail> {
     Ok(result)
 }
 
+pub struct ClearPeriodRequest {
+    pub vault: PathBuf,
+    pub command_id: String,
+    pub source_id: String,
+    pub actor_id: String,
+    pub auth: AuthInput,
+}
+
+pub fn clear_service_period_fact(req: ClearPeriodRequest) -> Report {
+    match clear_period_inner(req) {
+        Ok(body) => Report {
+            code: EXIT_OK,
+            body,
+        },
+        Err(fail) => super::note_uncommitted(fail).into_report(),
+    }
+}
+
+fn clear_period_inner(req: ClearPeriodRequest) -> Result<Value, Fail> {
+    if !is_command_id(&req.command_id) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_command_id"));
+    }
+    if !is_prefixed_id(&req.source_id, "src_") {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_id"));
+    }
+    let actor_id = human_actor(&req.actor_id)?;
+    let session = super::open_real_session(&req.vault, &req.auth)?;
+    let canonical = format!(
+        "{PAYLOAD_VERSION}\nclear_period\nsource_id={}\nactor_id={actor_id}\n",
+        req.source_id
+    );
+    if let Some(body) = take_committed(&session, &req.command_id, &canonical)? {
+        return Ok(body);
+    }
+    let _source = store::source_by_id_with_cipher(&session.conn, &req.source_id, &session.cipher)
+        .map_err(|err| unseen_db(err, "source_lookup"))?
+        .ok_or_else(|| rejected("unknown_source"))?;
+
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "begin"))?;
+    if read_receipt(&tx, &req.command_id, &session.cipher)?.is_ready() {
+        return Err(rejected("command_race"));
+    }
+    let existing: Option<(String, i64, String, String)> = tx
+        .query_row(
+            "SELECT fact_id, revision, candidate_id, value_json FROM facts \
+             WHERE source_id = ?1 AND fact_type = 'stated_service_period' LIMIT 1",
+            [&req.source_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|err| db_fail(err, "lookup_fact"))?;
+
+    let mut cleared = false;
+    let mut fact_id_out = Value::Null;
+    let mut decision_id_out = Value::Null;
+    if let Some((fact_id, rev, cand_id, stored_old)) = existing {
+        let old_plain = session
+            .cipher
+            .decrypt_field("facts", &fact_id, "value_json", &stored_old)
+            .map_err(|err| cipher_tamper_fail(err, "decrypt_fact"))?;
+        let already_empty = serde_json::from_str::<Value>(&old_plain)
+            .ok()
+            .is_some_and(|v| v["period_start"].is_null() && v["period_end"].is_null());
+        if !already_empty {
+            let mut cleared_map = Map::new();
+            cleared_map.insert("type".into(), json!("stated_service_period"));
+            cleared_map.insert("statement".into(), json!("unknown"));
+            cleared_map.insert("payment_verified".into(), json!(false));
+            cleared_map.insert("purchase_id".into(), Value::Null);
+            cleared_map.insert("account_id".into(), Value::Null);
+            cleared_map.insert("observed_at".into(), Value::Null);
+            cleared_map.insert("time_status".into(), json!("unknown"));
+            cleared_map.insert("current_status".into(), json!("unknown"));
+            cleared_map.insert("period_start".into(), Value::Null);
+            cleared_map.insert("period_end".into(), Value::Null);
+            let new_json = Value::Object(cleared_map).to_string();
+            let dec_id =
+                ids::random_id("dec_").map_err(|err| crate::model::io_fail(err, "random"))?;
+            let now = super::now_ms();
+            let enc_prior = session
+                .cipher
+                .encrypt_field("decisions", &dec_id, "prior_value_json", &old_plain)
+                .map_err(|err| cipher_tamper_fail(err, "encrypt_decision"))?;
+            let enc_new = session
+                .cipher
+                .encrypt_field("decisions", &dec_id, "new_value_json", &new_json)
+                .map_err(|err| cipher_tamper_fail(err, "encrypt_decision"))?;
+            tx.execute(
+                "INSERT INTO decisions(decision_id, fact_id, command_id, candidate_id, slot, kind, actor_kind, actor_id, recorded_at, rule_version, prior_value_json, new_value_json, target_decision_id) \
+                 VALUES (?1, ?2, ?3, ?4, 'stated_service_period', 'human_correct', 'human', ?5, ?6, NULL, ?7, ?8, NULL)",
+                params![
+                    dec_id,
+                    fact_id,
+                    req.command_id,
+                    cand_id,
+                    actor_id,
+                    now,
+                    enc_prior,
+                    enc_new
+                ],
+            )
+            .map_err(|err| db_fail(err, "insert_decision"))?;
+            let enc_fact = session
+                .cipher
+                .encrypt_field("facts", &fact_id, "value_json", &new_json)
+                .map_err(|err| cipher_tamper_fail(err, "encrypt_fact"))?;
+            tx.execute(
+                "UPDATE facts SET value_json = ?2, revision = ?3 WHERE fact_id = ?1",
+                params![fact_id, enc_fact, rev + 1],
+            )
+            .map_err(|err| db_fail(err, "update_fact"))?;
+            cleared = true;
+            fact_id_out = json!(fact_id);
+            decision_id_out = json!(dec_id);
+        }
+    }
+
+    let mut body = honesty("Committed");
+    body.insert("slice".into(), json!("M4-real"));
+    body.insert("command_id".into(), json!(req.command_id));
+    body.insert("source_id".into(), json!(req.source_id));
+    body.insert("cleared".into(), json!(cleared));
+    body.insert("fact_id".into(), fact_id_out);
+    body.insert("decision_id".into(), decision_id_out);
+    body.insert("new_effect".into(), json!(cleared));
+    apply_format_honesty(&mut body, session.vault_format, session.protection);
+    let result = Value::Object(body);
+    let encoded = serde_json::to_string(&result)
+        .map_err(|_| Fail::new(EXIT_NOT_PRESERVED, "NotPreserved", "result_encode"))?;
+    insert_receipt(&tx, &req.command_id, &canonical, &encoded, &session.cipher)?;
+    tx.commit().map_err(|err| db_fail(err, "commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok(result)
+}
+
 pub struct UndoRequest {
     pub vault: PathBuf,
     pub command_id: String,

@@ -61,6 +61,15 @@ struct Flags {
     redact_terms: Vec<String>,
     port: Option<u16>,
     no_browser: bool,
+    account_id: Option<String>,
+    all: bool,
+    mailbox: Option<String>,
+    days: Option<u32>,
+    query: Option<String>,
+    max_items: Option<usize>,
+    dry_run: bool,
+    mail_secret_file: Option<PathBuf>,
+    mail_secret_stdin: bool,
     help: bool,
 }
 
@@ -118,6 +127,15 @@ impl Flags {
             redact_terms: Vec::new(),
             port: None,
             no_browser: false,
+            account_id: None,
+            all: false,
+            mailbox: None,
+            days: None,
+            query: None,
+            max_items: None,
+            dry_run: false,
+            mail_secret_file: None,
+            mail_secret_stdin: false,
             help: false,
         }
     }
@@ -161,10 +179,28 @@ pub fn execute(args: Vec<String>) -> Report {
     if command == "redact" && (flags.stop_at.is_some() || flags.inject.is_some()) {
         return usage("redact_has_no_hook");
     }
+    if (command == "sync-mail" || command == "mail-accounts")
+        && (flags.stop_at.is_some() || flags.inject.is_some())
+    {
+        return usage("sync_mail_has_no_hook");
+    }
     let hooks = match hooks_from(&flags) {
         Ok(hooks) => hooks,
         Err(fail) => return fail.into_report(),
     };
+    if (flags.account_id.is_some()
+        || flags.all
+        || flags.mailbox.is_some()
+        || flags.days.is_some()
+        || flags.query.is_some()
+        || flags.max_items.is_some()
+        || flags.dry_run
+        || flags.mail_secret_file.is_some()
+        || flags.mail_secret_stdin)
+        && command != "sync-mail"
+    {
+        return usage("sync_mail_flags_only_on_sync_mail");
+    }
     if !flags.redact_terms.is_empty() && command != "redact" {
         return usage("redact_term_only_on_redact");
     }
@@ -351,6 +387,37 @@ pub fn execute(args: Vec<String>) -> Report {
                 hooks,
             })
         }
+        "xlsx" => {
+            let (Some(vault), Some(command_id), Some(source)) =
+                (flags.vault, flags.command_id, flags.source)
+            else {
+                return usage("xlsx_required_flags");
+            };
+            if flags.media_type.is_some() {
+                return usage("xlsx_media_type_fixed");
+            }
+            engine::submit_xlsx(engine::CsvRequest {
+                vault,
+                command_id,
+                source,
+                batch_id: flags.batch_id,
+                auth,
+                hooks,
+            })
+        }
+        "reextract" => {
+            let Some(vault) = flags.vault else {
+                return usage("vault_required");
+            };
+            if flags.stop_at.is_some() || flags.inject.is_some() {
+                return usage("reextract_has_no_hook");
+            }
+            engine::reextract_source(engine::ReextractRequest {
+                vault,
+                source_id: flags.source_id,
+                auth,
+            })
+        }
         "annotate" => {
             let (Some(vault), Some(source_id)) = (flags.vault, flags.source_id) else {
                 return usage("annotate_required_flags");
@@ -370,6 +437,8 @@ pub fn execute(args: Vec<String>) -> Report {
                 license_key: None,
                 license_scope: flags.license_scope,
                 reimburse_status: flags.reimburse_status,
+                subscription_id: None,
+                is_addon_or_prorated: None,
                 auth,
             })
         }
@@ -517,6 +586,42 @@ pub fn execute(args: Vec<String>) -> Report {
                 hooks,
             })
         }
+        "mail-accounts" => {
+            let Some(vault) = flags.vault else {
+                return usage("vault_required");
+            };
+            engine::list_mail_accounts_cli(&vault, auth)
+        }
+        "sync-mail" => {
+            let Some(vault) = flags.vault else {
+                return usage("sync_mail_required_flags");
+            };
+            if flags.all && flags.account_id.is_some() {
+                return usage("sync_mail_all_and_account_id_conflict");
+            }
+            if !flags.all && flags.account_id.is_none() {
+                return usage("sync_mail_required_flags");
+            }
+            if flags.mail_secret_file.is_some() && flags.mail_secret_stdin {
+                return usage("mail_secret_conflict");
+            }
+            if flags.mail_secret_stdin && (flags.passphrase_stdin || flags.recovery_key_stdin) {
+                return usage("stdin_secret_conflict");
+            }
+            engine::sync_mail_cli(engine::SyncMailCliRequest {
+                vault,
+                account_id: flags.account_id,
+                all: flags.all,
+                mailbox: flags.mailbox,
+                days: flags.days,
+                query: flags.query,
+                max_items: flags.max_items,
+                dry_run: flags.dry_run,
+                mail_secret_file: flags.mail_secret_file,
+                mail_secret_stdin: flags.mail_secret_stdin,
+                auth,
+            })
+        }
         "cancel" => {
             let (Some(vault), Some(command_id), Some(generation)) =
                 (flags.vault, flags.command_id, flags.generation)
@@ -567,6 +672,21 @@ fn parse(args: &[String]) -> Result<(String, Flags), Fail> {
                 index += 1;
                 continue;
             }
+            "--dry-run" => {
+                flags.dry_run = true;
+                index += 1;
+                continue;
+            }
+            "--all" => {
+                flags.all = true;
+                index += 1;
+                continue;
+            }
+            "--mail-secret-stdin" => {
+                flags.mail_secret_stdin = true;
+                index += 1;
+                continue;
+            }
             "--help" | "-h" => {
                 flags.help = true;
                 index += 1;
@@ -578,6 +698,12 @@ fn parse(args: &[String]) -> Result<(String, Flags), Fail> {
                         .extra("flag", json!(flag)),
                 );
             }
+            "--mail-secret" => {
+                return Err(
+                    Fail::new(EXIT_USAGE, "Usage", "mail_secret_cli_arg_forbidden")
+                        .extra("flag", json!(flag)),
+                );
+            }
             _ if flag.starts_with("--passphrase=")
                 || flag.starts_with("--recovery-key=")
                 || flag.starts_with("--new-passphrase=") =>
@@ -585,6 +711,13 @@ fn parse(args: &[String]) -> Result<(String, Flags), Fail> {
                 let name = flag.split('=').next().unwrap_or(flag);
                 return Err(
                     Fail::new(EXIT_USAGE, "Usage", "passphrase_cli_arg_forbidden")
+                        .extra("flag", json!(name)),
+                );
+            }
+            _ if flag.starts_with("--mail-secret=") => {
+                let name = flag.split('=').next().unwrap_or(flag);
+                return Err(
+                    Fail::new(EXIT_USAGE, "Usage", "mail_secret_cli_arg_forbidden")
                         .extra("flag", json!(name)),
                 );
             }
@@ -644,6 +777,24 @@ fn parse(args: &[String]) -> Result<(String, Flags), Fail> {
                         .map_err(|_| Fail::new(EXIT_USAGE, "Usage", "bad_port"))?,
                 );
             }
+            "--account-id" => flags.account_id = Some(value),
+            "--mailbox" => flags.mailbox = Some(value),
+            "--days" => {
+                flags.days = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| Fail::new(EXIT_USAGE, "Usage", "bad_days"))?,
+                );
+            }
+            "--query" => flags.query = Some(value),
+            "--max" => {
+                flags.max_items = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| Fail::new(EXIT_USAGE, "Usage", "bad_max"))?,
+                );
+            }
+            "--mail-secret-file" => flags.mail_secret_file = Some(PathBuf::from(value)),
             "--passphrase-file" => flags.passphrase_file = Some(PathBuf::from(value)),
             "--recovery-key-file" => flags.recovery_key_file = Some(PathBuf::from(value)),
             "--recovery-key-out" => flags.recovery_key_out = Some(PathBuf::from(value)),
@@ -739,6 +890,8 @@ fn is_known_command(command: &str) -> bool {
             | "html"
             | "pdf"
             | "csv"
+            | "xlsx"
+            | "reextract"
             | "annotate"
             | "record-fact"
             | "fragment"
@@ -750,6 +903,8 @@ fn is_known_command(command: &str) -> bool {
             | "export"
             | "correct"
             | "undo"
+            | "mail-accounts"
+            | "sync-mail"
             | "cancel"
     )
 }

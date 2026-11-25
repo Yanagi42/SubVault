@@ -1,12 +1,14 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::crypto::{
     self, AuthInput, Credential, CredentialError, CryptoError, NewPassphraseInput, ProtectionMode,
@@ -36,7 +38,7 @@ use crate::model::{
 use crate::store::{self, CommandRow, ObjectRow, OccurrenceRow, SourceRow};
 
 #[path = "csv_ingest.rs"]
-mod csv_ingest;
+pub(crate) mod csv_ingest;
 #[path = "decide.rs"]
 mod decide;
 #[path = "export.rs"]
@@ -44,24 +46,24 @@ mod export;
 #[path = "fragment.rs"]
 mod fragment;
 #[path = "html.rs"]
-mod html;
+pub(crate) mod html;
 #[path = "pdf.rs"]
-mod pdf;
+pub(crate) mod pdf;
 #[path = "redact.rs"]
 mod redact;
 #[path = "review.rs"]
 mod review;
 
-pub use csv_ingest::{submit_csv, CsvRequest};
+pub use csv_ingest::{submit_csv, submit_xlsx, CsvRequest};
 pub use decide::{
-    correct_fact, query_facts, record_manual_fact, undo_decision, CorrectRequest,
-    ManualFactRequest, UndoRequest,
+    clear_service_period_fact, correct_fact, query_facts, record_manual_fact, undo_decision,
+    ClearPeriodRequest, CorrectRequest, ManualFactRequest, UndoRequest,
 };
 pub(crate) use export::export_package_in_memory;
 pub use export::{export_copy, ExportRequest};
 pub use fragment::{query_candidates, submit_fragment, FragmentRequest};
 pub(crate) use html::decode_html_bytes;
-pub use html::{submit_html, HtmlRequest};
+pub use html::{submit_email, submit_html, HtmlRequest};
 pub use pdf::{submit_pdf, PdfRequest};
 pub(crate) use redact::redact_vault_source_in_memory;
 pub use redact::{redact_template, RedactRequest};
@@ -296,6 +298,8 @@ pub fn help_report() -> Report {
             "html --vault PATH --command-id ID --source PATH [--batch-id ID]",
             "pdf --vault PATH --command-id ID --source PATH [--batch-id ID]",
             "csv --vault PATH --command-id ID --source PATH [--batch-id ID]",
+            "xlsx --vault PATH --command-id ID --source PATH [--batch-id ID]",
+            "reextract --vault PATH [--source-id ID]",
             "annotate --vault PATH --source-id ID [--vendor NAME] [--plan NAME] [--account LABEL] [--cycle monthly|yearly|quarterly|weekly|one_time|unknown] [--category NAME] [--bill-date YYYY-MM-DD] [--notes TEXT] [--asset-kind subscription|license|hardware|reimbursable|general] [--warranty-end YYYY-MM-DD] [--license-scope TEXT] [--reimburse-status none|pending|submitted|reimbursed]",
             "record-fact --vault PATH --command-id ID --source-id ID [--currency CODE --amount-text TEXT] [--period-start YYYY-MM-DD --period-end YYYY-MM-DD] --actor-id ID",
             "candidates --vault PATH [--source-id ID]",
@@ -306,6 +310,8 @@ pub fn help_report() -> Report {
             "redact (--source PATH | --vault PATH --source-id ID) --out PATH [--redact-term STR]...",
             "correct --vault PATH --command-id ID --fact-id ID --expected-revision N --amount-text TEXT [--currency CODE] --actor-id ID",
             "undo --vault PATH --command-id ID --decision-id ID --expected-revision N --actor-id ID",
+            "mail-accounts --vault PATH",
+            "sync-mail --vault PATH (--account-id ID | --all) [--mailbox NAME] [--days N] [--query STR] [--max N] [--dry-run] [--mail-secret-file PATH|--mail-secret-stdin]",
             "cancel --vault PATH --command-id ID --generation N [--kind preservation|fragment|extraction|csv]",
             "recover --vault PATH",
             "hold --vault PATH --stop-at lock_held --checkpoint PATH"
@@ -1441,6 +1447,8 @@ pub struct AnnotateRequest {
     pub license_key: Option<String>,
     pub license_scope: Option<String>,
     pub reimburse_status: Option<String>,
+    pub subscription_id: Option<String>,
+    pub is_addon_or_prorated: Option<bool>,
     pub auth: AuthInput,
 }
 
@@ -1458,7 +1466,15 @@ fn annotate_inner(req: AnnotateRequest) -> Result<Report, Fail> {
     if let Some(ref cycle) = req.billing_cycle {
         if !matches!(
             cycle.as_str(),
-            "monthly" | "yearly" | "quarterly" | "weekly" | "one_time" | "unknown"
+            "monthly"
+                | "yearly"
+                | "quarterly"
+                | "weekly"
+                | "semi_annual"
+                | "biennial"
+                | "custom"
+                | "one_time"
+                | "unknown"
         ) {
             return Err(Fail::new(EXIT_USAGE, "Usage", "bad_billing_cycle"));
         }
@@ -1551,6 +1567,10 @@ fn annotate_inner(req: AnnotateRequest) -> Result<Report, Fail> {
         license_key: clean_opt(req.license_key, existing.license_key),
         license_scope: clean_opt(req.license_scope, existing.license_scope),
         reimburse_status: req.reimburse_status.unwrap_or(existing.reimburse_status),
+        subscription_id: clean_opt(req.subscription_id, existing.subscription_id),
+        is_addon_or_prorated: req
+            .is_addon_or_prorated
+            .unwrap_or(existing.is_addon_or_prorated),
     };
     let tx = session
         .conn
@@ -1612,13 +1632,120 @@ pub(crate) fn unlock_vault_session(path: &Path, auth: &AuthInput) -> Result<Unlo
     })
 }
 
+pub(crate) const REAL_TEXT_RULES_VERSION: &str = "real-text-bilingual-2";
+pub(crate) const REAL_XML_RULES_VERSION: &str = "real-fapiao-xml-1";
+const MAX_REAL_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FAPIAO_XML_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn has_pdf_magic(bytes: &[u8]) -> bool {
+    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let start = rest
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    rest[start..].starts_with(b"%PDF-")
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceExtractionInfo {
+    pub extractor: String,
+    pub rules_version: String,
+    pub run_status: String,
+    pub detail: Value,
+    pub outdated_rules: bool,
+}
+
 pub(crate) struct WorkspaceRawData {
     pub sources: Vec<Value>,
     pub occurrences: Vec<Value>,
     pub facts: Vec<Value>,
     pub candidates: Vec<Value>,
     pub annotations: Vec<store::SourceAnnotation>,
+    pub subscriptions: Vec<(store::SubscriptionRow, Vec<store::PricePhaseRow>)>,
+    pub preferences: store::VaultPreferences,
+    pub mail_provenance: std::collections::BTreeMap<String, (String, Option<String>)>,
+    pub extractions: std::collections::BTreeMap<String, WorkspaceExtractionInfo>,
     pub alerts: Vec<Value>,
+}
+
+fn looks_extractable_source(media_type: &str, display_name: &str) -> bool {
+    if display_name.starts_with("自录-") {
+        return false;
+    }
+    let base = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        base.as_str(),
+        "application/pdf"
+            | "text/html"
+            | "message/rfc822"
+            | "multipart/related"
+            | "text/csv"
+            | "application/xml"
+            | "text/xml"
+            | "text/plain"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ) {
+        return true;
+    }
+    let low = display_name.to_ascii_lowercase();
+    [
+        ".pdf", ".html", ".htm", ".eml", ".mhtml", ".mht", ".csv", ".xlsx", ".xml", ".txt",
+    ]
+    .iter()
+    .any(|ext| low.ends_with(ext))
+}
+
+fn compute_run_outdated(
+    extractor: &str,
+    rules_version: &str,
+    detail: &Value,
+    source_candidates: &[Value],
+) -> bool {
+    match extractor {
+        "subvault-csv" => rules_version != csv_ingest::statement::REAL_CSV_RULES_VERSION,
+        "subvault-pdf" => {
+            rules_version != crate::real_extract::REAL_RULES_VERSION
+                && detail.get("extracted_chars").is_none()
+        }
+        "subvault-html" => {
+            if rules_version == crate::real_extract::REAL_HTML_RULES_VERSION {
+                return false;
+            }
+            if source_candidates.iter().any(|c| {
+                c["locator"]["rules_version"].as_str()
+                    == Some(crate::real_extract::REAL_HTML_RULES_VERSION)
+            }) {
+                return false;
+            }
+            if source_candidates
+                .iter()
+                .any(|c| c["locator"]["rules_version"].as_str() == Some("real-html-bilingual-1"))
+            {
+                return true;
+            }
+            let status = detail["extraction"].as_str().unwrap_or("");
+            let reason = detail["reason"].as_str();
+            status == "no_match"
+                && !matches!(
+                    reason,
+                    Some(
+                        "webmail_shell_iframe_only"
+                            | "email_has_pdf_attachment"
+                            | "credit_note_total"
+                            | "unjudged_order_total"
+                    )
+                )
+        }
+        "subvault-fragment" => true,
+        "subvault-text" => rules_version != REAL_TEXT_RULES_VERSION,
+        "subvault-xml" => rules_version != REAL_XML_RULES_VERSION,
+        _ => false,
+    }
 }
 
 /// Single-connection read-only loader for the local workbench snapshot.
@@ -1638,6 +1765,12 @@ pub(crate) fn read_workspace_data(
         .map_err(|err| unseen_db(err, "list_occurrences"))?;
     let annotations = store::list_annotations_with_cipher(&conn, &cipher)
         .map_err(|err| unseen_db(err, "list_annotations"))?;
+    let subscriptions = store::list_subscriptions_with_cipher(&conn, &cipher)
+        .map_err(|err| unseen_db(err, "list_subscriptions"))?;
+    let preferences = store::get_preferences_with_cipher(&conn, &cipher)
+        .map_err(|err| unseen_db(err, "get_preferences"))?;
+    let mail_provenance = store::list_mail_source_provenance_with_cipher(&conn, &cipher)
+        .map_err(|err| unseen_db(err, "list_mail_provenance"))?;
 
     let obj_relpaths: std::collections::BTreeMap<&str, &str> = object_rows
         .iter()
@@ -1733,9 +1866,14 @@ pub(crate) fn read_workspace_data(
         }));
     }
 
+    let mut first_display_by_source: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let occurrences: Vec<Value> = occurrence_rows
         .into_iter()
         .map(|row| {
+            first_display_by_source
+                .entry(row.source_id.clone())
+                .or_insert_with(|| row.display_name.clone());
             json!({
                 "occurrence_id": row.occurrence_id,
                 "source_id": row.source_id,
@@ -1754,13 +1892,73 @@ pub(crate) fn read_workspace_data(
         Err(_) => Vec::new(),
     };
 
+    // Latest static extraction run (excluding `subvault-manual`) per source_id & source_version_id
+    let mut latest_static_run_by_sv: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut latest_extraction_raw: std::collections::BTreeMap<
+        String,
+        (String, String, String, Value),
+    > = std::collections::BTreeMap::new();
+
+    if store::table_exists(&conn, "extraction_runs").unwrap_or(false)
+        && store::table_exists(&conn, "extraction_attempts").unwrap_or(false)
+    {
+        let mut r_stmt = conn
+            .prepare(
+                "SELECT r.run_id, r.source_id, r.source_version_id, r.extractor, r.rules_version, \
+                 r.status, a.attempt_id, a.detail_json \
+                 FROM extraction_runs r \
+                 LEFT JOIN extraction_attempts a ON a.run_id = r.run_id \
+                   AND a.attempt_no = (SELECT MAX(a2.attempt_no) FROM extraction_attempts a2 WHERE a2.run_id = r.run_id) \
+                 WHERE r.extractor != 'subvault-manual' \
+                 ORDER BY r.rowid DESC",
+            )
+            .map_err(|err| unseen_db(err, "extraction_runs"))?;
+        let r_rows = r_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })
+            .map_err(|err| unseen_db(err, "extraction_runs"))?;
+        for r_row in r_rows {
+            let (run_id, source_id, sv_id, extractor, rules_version, status, att_id, enc_detail) =
+                r_row.map_err(|err| unseen_db(err, "extraction_runs"))?;
+            if status == "succeeded" {
+                latest_static_run_by_sv
+                    .entry(sv_id)
+                    .or_insert_with(|| run_id.clone());
+            }
+            latest_extraction_raw.entry(source_id).or_insert_with(|| {
+                let detail = match (att_id, enc_detail) {
+                    (Some(aid), Some(enc)) => cipher
+                        .decrypt_field("extraction_attempts", &aid, "detail_json", &enc)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .unwrap_or_else(|| json!({})),
+                    _ => json!({}),
+                };
+                (extractor, rules_version, status, detail)
+            });
+        }
+    }
+
     let mut candidates = Vec::new();
+    let mut cands_by_source_tmp: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
     if store::table_exists(&conn, "candidates").unwrap_or(false) {
         let mut stmt = conn
             .prepare(
                 "SELECT c.candidate_id, c.run_id, c.attempt_id, c.ordinal, c.kind, c.usable, \
                  c.excerpt, c.value_json, c.locator_json, c.adopted, sv.source_id, sv.object_id, \
-                 sv.content_sha256, sv.role, sv.eml, r.status, sv.source_version_id \
+                 sv.content_sha256, sv.role, sv.eml, r.status, sv.source_version_id, r.extractor \
                  FROM candidates c \
                  JOIN source_versions sv ON sv.source_version_id = c.source_version_id \
                  JOIN extraction_runs r ON r.run_id = c.run_id \
@@ -1787,12 +1985,24 @@ pub(crate) fn read_workspace_data(
                     row.get::<_, i64>(14)?,
                     row.get::<_, String>(15)?,
                     row.get::<_, String>(16)?,
+                    row.get::<_, String>(17)?,
                 ))
             })
             .map_err(|err| unseen_db(err, "candidates"))?;
         for row in rows {
             let row = row.map_err(|err| unseen_db(err, "candidates"))?;
             if checked_objects.get(&row.11).copied().flatten() == Some(false) {
+                continue;
+            }
+            // Select candidates from the latest succeeded static extraction_runs row per source_version_id
+            if row.17 == "subvault-manual" {
+                continue;
+            }
+            if let Some(latest_run_id) = latest_static_run_by_sv.get(&row.16) {
+                if &row.1 != latest_run_id {
+                    continue;
+                }
+            } else if row.15 != "succeeded" {
                 continue;
             }
             let plain_sv_hash = cipher
@@ -1852,7 +2062,69 @@ pub(crate) fn read_workspace_data(
                     map.insert("display_excerpt".into(), display);
                 }
             }
+            cands_by_source_tmp
+                .entry(row.10.clone())
+                .or_default()
+                .push(item.clone());
             candidates.push(item);
+        }
+    }
+
+    let mut human_fact_sources: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for fact in &facts {
+        if let Some(sid) = fact["source_id"].as_str() {
+            if fact["decisions"].as_array().is_some_and(|ds| {
+                ds.iter()
+                    .any(|d| d["kind"].as_str() == Some("human_record"))
+            }) {
+                human_fact_sources.insert(sid.to_string());
+            }
+        }
+    }
+
+    let mut extractions: std::collections::BTreeMap<String, WorkspaceExtractionInfo> =
+        std::collections::BTreeMap::new();
+    for src in &source_rows {
+        let sid = &src.source_id;
+        if let Some((extractor, rules_version, run_status, detail)) =
+            latest_extraction_raw.remove(sid)
+        {
+            let src_cands = cands_by_source_tmp
+                .get(sid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let outdated_rules =
+                compute_run_outdated(&extractor, &rules_version, &detail, src_cands);
+            extractions.insert(
+                sid.clone(),
+                WorkspaceExtractionInfo {
+                    extractor,
+                    rules_version,
+                    run_status,
+                    detail,
+                    outdated_rules,
+                },
+            );
+        } else {
+            let disp = first_display_by_source
+                .get(sid)
+                .map(String::as_str)
+                .unwrap_or("");
+            let outdated_rules = !human_fact_sources.contains(sid)
+                && looks_extractable_source(&src.media_type, disp);
+            if outdated_rules {
+                extractions.insert(
+                    sid.clone(),
+                    WorkspaceExtractionInfo {
+                        extractor: "none".into(),
+                        rules_version: "none".into(),
+                        run_status: "none".into(),
+                        detail: json!({ "extraction": "unextracted" }),
+                        outdated_rules: true,
+                    },
+                );
+            }
         }
     }
 
@@ -1862,8 +2134,948 @@ pub(crate) fn read_workspace_data(
         facts,
         candidates,
         annotations,
+        subscriptions,
+        preferences,
+        mail_provenance,
+        extractions,
         alerts,
     })
+}
+
+pub(crate) fn is_source_rules_outdated(path: &Path, source_id: &str, auth: &AuthInput) -> bool {
+    if !is_prefixed_id(source_id, "src_") {
+        return false;
+    }
+    let Ok(raw) = read_workspace_data(path, auth, false) else {
+        return false;
+    };
+    raw.extractions
+        .get(source_id)
+        .is_some_and(|e| e.outdated_rules)
+}
+
+// --- Format 6 Real Text (.txt), Chinese 数电票 (.xml), and Re-extraction ---
+
+pub struct RealTextRequest {
+    pub vault: PathBuf,
+    pub command_id: String,
+    pub source: PathBuf,
+    pub batch_id: Option<String>,
+    pub auth: AuthInput,
+    pub hooks: Hooks,
+}
+
+pub struct ReextractRequest {
+    pub vault: PathBuf,
+    pub source_id: Option<String>,
+    pub auth: AuthInput,
+}
+
+pub fn submit_real_text(req: RealTextRequest) -> Report {
+    match submit_real_structured_file(req, StructuredFileKind::PlainText) {
+        Ok(report) => report,
+        Err(fail) => note_uncommitted(fail).into_report(),
+    }
+}
+
+pub fn submit_fapiao_xml(req: RealTextRequest) -> Report {
+    match submit_real_structured_file(req, StructuredFileKind::FapiaoXml) {
+        Ok(report) => report,
+        Err(fail) => note_uncommitted(fail).into_report(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructuredFileKind {
+    PlainText,
+    FapiaoXml,
+}
+
+fn submit_real_structured_file(
+    req: RealTextRequest,
+    kind: StructuredFileKind,
+) -> Result<Report, Fail> {
+    if req.hooks.stop_at.is_some() || req.hooks.inject_point.is_some() {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "real_text_has_no_hook")
+            .extra("new_effect", json!(false)));
+    }
+    if !is_command_id(&req.command_id) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_command_id"));
+    }
+    let max_bytes = match kind {
+        StructuredFileKind::PlainText => MAX_REAL_TEXT_BYTES,
+        StructuredFileKind::FapiaoXml => MAX_FAPIAO_XML_BYTES,
+    };
+    let meta = fs::metadata(&req.source)
+        .map_err(|err| io_fail(err, "source_stat").extra("preservation", json!(NOT_PRESERVED)))?;
+    if !meta.is_file() {
+        return Err(Fail::new(EXIT_REJECTED, "Rejected", "source_not_a_file")
+            .extra("preservation", json!(NOT_PRESERVED))
+            .extra("new_effect", json!(false)));
+    }
+    if meta.len() == 0 {
+        return Err(Fail::new(EXIT_REJECTED, "Rejected", "empty_fragment")
+            .extra("preservation", json!(NOT_PRESERVED))
+            .extra("new_effect", json!(false)));
+    }
+    if meta.len() > max_bytes {
+        return Err(Fail::new(EXIT_REJECTED, "Rejected", "over_input_budget")
+            .extra("stat_size", json!(meta.len()))
+            .extra("limit", json!(max_bytes))
+            .extra("preservation", json!(NOT_PRESERVED))
+            .extra("new_effect", json!(false)));
+    }
+
+    let media_type = match kind {
+        StructuredFileKind::PlainText => "text/plain;charset=utf-8",
+        StructuredFileKind::FapiaoXml => "application/xml",
+    };
+    let display_name = req
+        .source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+
+    let imp = import_file(ImportRequest {
+        vault: req.vault.clone(),
+        command_id: req.command_id.clone(),
+        batch_id: req.batch_id.clone(),
+        media_type: media_type.to_string(),
+        source: req.source.clone(),
+        display_name,
+        auth: req.auth.clone(),
+        hooks: Hooks::default(),
+    });
+    if imp.code != EXIT_OK {
+        return Ok(imp);
+    }
+
+    let mut body = imp.body;
+    let reused = body["storage_reused"].as_bool().unwrap_or(false)
+        || body["outcome"].as_str() == Some("AlreadyPreserved");
+    if reused {
+        return Ok(Report {
+            code: EXIT_OK,
+            body,
+        });
+    }
+
+    let source_id = body["source_id"].as_str().unwrap_or("").to_string();
+    if !is_prefixed_id(&source_id, "src_") {
+        return Ok(Report {
+            code: EXIT_OK,
+            body,
+        });
+    }
+
+    let session = open_real_session(&req.vault, &req.auth)?;
+    let summary = reextract_single_source_in_session(&session, &source_id, &req.command_id)?;
+    if let Some(map) = body.as_object_mut() {
+        for key in [
+            "extraction",
+            "reason",
+            "rules_version",
+            "candidate_ids",
+            "facts",
+        ] {
+            if let Some(v) = summary.get(key) {
+                map.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Ok(Report {
+        code: EXIT_OK,
+        body,
+    })
+}
+
+pub fn reextract_source(req: ReextractRequest) -> Report {
+    match reextract_inner(req) {
+        Ok(body) => Report {
+            code: EXIT_OK,
+            body,
+        },
+        Err(fail) => note_uncommitted(fail).into_report(),
+    }
+}
+
+fn reextract_inner(req: ReextractRequest) -> Result<Value, Fail> {
+    if let Some(ref sid) = req.source_id {
+        if !is_prefixed_id(sid, "src_") {
+            return Err(Fail::new(EXIT_USAGE, "Usage", "bad_id"));
+        }
+    }
+    let session = open_real_session(&req.vault, &req.auth)?;
+    let cmd_id = ids::random_id("reex_").map_err(|err| io_fail(err, "random"))?;
+
+    if let Some(source_id) = req.source_id {
+        let mut summary = reextract_single_source_in_session(&session, &source_id, &cmd_id)?;
+        if let Some(map) = summary.as_object_mut() {
+            map.insert("program".into(), json!("subvault"));
+            map.insert("outcome".into(), json!("Reextracted"));
+            map.insert("slice".into(), json!("M4-real"));
+            map.insert("new_effect".into(), json!(true));
+            apply_format_honesty(map, session.vault_format, session.protection);
+        }
+        return Ok(summary);
+    }
+
+    // Bulk CLI reextract across all eligible sources in the vault
+    let all_sources = store::list_sources_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| db_fail(err, "list_sources"))?;
+    let mut results = Vec::new();
+    let mut reextracted_count = 0usize;
+    let mut skipped_count = 0usize;
+    for src in all_sources {
+        let item_cmd = ids::random_id("reex_").map_err(|err| io_fail(err, "random"))?;
+        match reextract_single_source_in_session(&session, &src.source_id, &item_cmd) {
+            Ok(summary) => {
+                reextracted_count += 1;
+                results.push(summary);
+            }
+            Err(fail)
+                if matches!(
+                    fail.reason.as_str(),
+                    "unsupported_reextract_format" | "manual_or_promoted_source"
+                ) =>
+            {
+                skipped_count += 1;
+            }
+            Err(fail) => return Err(fail),
+        }
+    }
+    let mut body = honesty("Reextracted");
+    body.insert("slice".into(), json!("M4-real"));
+    body.insert("reextracted_count".into(), json!(reextracted_count));
+    body.insert("skipped_count".into(), json!(skipped_count));
+    body.insert("results".into(), Value::Array(results));
+    body.insert("new_effect".into(), json!(reextracted_count > 0));
+    apply_format_honesty(&mut body, session.vault_format, session.protection);
+    Ok(Value::Object(body))
+}
+
+struct ReextractOutcome {
+    extractor: &'static str,
+    normalization: &'static str,
+    join_version: &'static str,
+    rules_version: &'static str,
+    role: &'static str,
+    extraction_status: &'static str,
+    reason: Option<&'static str>,
+    detail_json: Value,
+    candidates: Vec<crate::real_extract::RealCandidate>,
+    adopt_amount_idx: Option<usize>,
+    adopt_period_idx: Option<usize>,
+    hints: crate::real_extract::ExtractedHints,
+}
+
+fn extract_fapiao_xml_as_real(bytes: &[u8]) -> crate::real_extract::RealBillExtraction {
+    let Some(fp) = csv_ingest::xlsx::parse_fapiao_xml(bytes) else {
+        return crate::real_extract::RealBillExtraction {
+            status: "no_match",
+            reason: Some("xml_not_fapiao"),
+            page_count: 1,
+            candidates: Vec::new(),
+            adopt_amount_idx: None,
+            adopt_period_idx: None,
+            hints: crate::real_extract::ExtractedHints::default(),
+        };
+    };
+    let joined_items = fp.item_names.join("、");
+    let row_hints = csv_ingest::statement::infer_csv_row_hints(
+        fp.seller_name.as_deref().unwrap_or(""),
+        &joined_items,
+        fp.item_category.as_deref(),
+    );
+    let hints = crate::real_extract::ExtractedHints {
+        vendor: fp.seller_name.clone(),
+        plan_name: if joined_items.is_empty() {
+            None
+        } else {
+            Some(joined_items.clone())
+        },
+        category: fp.item_category.clone().or(row_hints.category),
+        billing_cycle: row_hints.billing_cycle,
+        bill_date: fp.issue_date.clone(),
+        ..Default::default()
+    };
+
+    let excerpt = format!(
+        "{}{}{}",
+        fp.seller_name.as_deref().unwrap_or("数电票"),
+        if joined_items.is_empty() { "" } else { " · " },
+        joined_items
+    );
+
+    if fp.is_credit_note {
+        let mut value = Map::new();
+        value.insert("kind".into(), json!("credit_note_total"));
+        value.insert("currency".into(), json!(fp.currency));
+        if let Some(ref amt) = fp.amount_text {
+            value.insert("amount_text".into(), json!(amt));
+        }
+        value.insert("payment_verified".into(), json!(false));
+        let locator = json!({
+            "kind": "fapiao_xml",
+            "rules_version": REAL_XML_RULES_VERSION,
+            "invoice_number": fp.invoice_number,
+            "invoice_type": fp.invoice_type,
+            "is_credit_note": true,
+        });
+        return crate::real_extract::RealBillExtraction {
+            status: "no_match",
+            reason: Some("credit_note_total"),
+            page_count: 1,
+            candidates: vec![crate::real_extract::RealCandidate {
+                kind: "credit_note_total".into(),
+                usable: false,
+                excerpt,
+                value,
+                locator,
+            }],
+            adopt_amount_idx: None,
+            adopt_period_idx: None,
+            hints,
+        };
+    }
+
+    if let Some(amt) = fp
+        .amount_text
+        .as_deref()
+        .and_then(crate::real_extract::normalize_amount_text)
+    {
+        let mut value = Map::new();
+        value.insert("kind".into(), json!("stated_amount_paid"));
+        value.insert("currency".into(), json!(fp.currency));
+        value.insert("amount_text".into(), json!(amt));
+        value.insert("payment_verified".into(), json!(false));
+        let locator = json!({
+            "kind": "fapiao_xml",
+            "rules_version": REAL_XML_RULES_VERSION,
+            "invoice_number": fp.invoice_number,
+            "invoice_type": fp.invoice_type,
+            "seller_name": fp.seller_name,
+        });
+        return crate::real_extract::RealBillExtraction {
+            status: "matched",
+            reason: None,
+            page_count: 1,
+            candidates: vec![crate::real_extract::RealCandidate {
+                kind: "stated_amount_paid".into(),
+                usable: true,
+                excerpt,
+                value,
+                locator,
+            }],
+            adopt_amount_idx: Some(0),
+            adopt_period_idx: None,
+            hints,
+        };
+    }
+
+    crate::real_extract::RealBillExtraction {
+        status: "no_match",
+        reason: Some("no_matching_lines"),
+        page_count: 1,
+        candidates: Vec::new(),
+        adopt_amount_idx: None,
+        adopt_period_idx: None,
+        hints,
+    }
+}
+
+fn run_static_extractor_in_memory(
+    bytes: &[u8],
+    media_type: &str,
+    display_name: &str,
+) -> Result<ReextractOutcome, Fail> {
+    let base_mt = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let lower = display_name.to_ascii_lowercase();
+
+    // Never overwrite manual self-declared or CSV-promoted evidence records
+    if bytes.starts_with(b"SubVault Self-Declared Entry")
+        || bytes.starts_with(b"SubVault CSV Row Evidence")
+    {
+        return Err(Fail::new(
+            EXIT_REJECTED,
+            "Rejected",
+            "manual_or_promoted_source",
+        ));
+    }
+
+    // 1. PDF
+    if base_mt == "application/pdf" || lower.ends_with(".pdf") || has_pdf_magic(bytes) {
+        match crate::pdf_parse::extract_pages_with_meta(bytes) {
+            Ok((pages, meta)) => {
+                let mut real = crate::real_extract::extract_real_pdf_from_pages(pages);
+                if real.status == "no_match"
+                    && real.candidates.is_empty()
+                    && real.reason.is_none_or(|r| r == "no_matching_lines")
+                {
+                    if meta.extracted_chars == 0 {
+                        if meta.unmapped_glyph_runs > 0 {
+                            real.status = "unsupported";
+                            real.reason = Some("unmapped_font_encoding");
+                        } else if meta.has_image_xobjects {
+                            real.reason = Some("scanned_pdf_no_text");
+                        } else {
+                            real.reason = Some("no_extractable_text");
+                        }
+                    } else {
+                        real.reason = Some("no_matching_lines");
+                    }
+                }
+                let detail_json = json!({
+                    "extraction": real.status,
+                    "reason": real.reason,
+                    "rules_version": crate::real_extract::REAL_RULES_VERSION,
+                    "page_count": meta.page_count,
+                    "extracted_chars": meta.extracted_chars,
+                    "has_image_xobjects": meta.has_image_xobjects,
+                    "unmapped_glyph_runs": meta.unmapped_glyph_runs,
+                    "decrypted_empty_password": meta.decrypted_empty_password,
+                    "skipped_bad_xobjects": meta.skipped_bad_xobjects,
+                });
+                return Ok(ReextractOutcome {
+                    extractor: "subvault-pdf",
+                    normalization: "pdf-layout-2",
+                    join_version: "pdf-lines-1",
+                    rules_version: crate::real_extract::REAL_RULES_VERSION,
+                    role: "user_provided_pdf",
+                    extraction_status: real.status,
+                    reason: real.reason,
+                    detail_json,
+                    candidates: real.candidates,
+                    adopt_amount_idx: real.adopt_amount_idx,
+                    adopt_period_idx: real.adopt_period_idx,
+                    hints: real.hints,
+                });
+            }
+            Err(reason) => {
+                let detail_json = json!({
+                    "extraction": "unsupported",
+                    "reason": reason,
+                    "rules_version": crate::real_extract::REAL_RULES_VERSION,
+                    "page_count": 0,
+                    "extracted_chars": 0,
+                });
+                return Ok(ReextractOutcome {
+                    extractor: "subvault-pdf",
+                    normalization: "pdf-layout-2",
+                    join_version: "pdf-lines-1",
+                    rules_version: crate::real_extract::REAL_RULES_VERSION,
+                    role: "user_provided_pdf",
+                    extraction_status: "unsupported",
+                    reason: Some(reason),
+                    detail_json,
+                    candidates: Vec::new(),
+                    adopt_amount_idx: None,
+                    adopt_period_idx: None,
+                    hints: crate::real_extract::ExtractedHints::default(),
+                });
+            }
+        }
+    }
+
+    // 2. Email (.eml / .mhtml / .mht)
+    if matches!(base_mt.as_str(), "message/rfc822" | "multipart/related")
+        || lower.ends_with(".eml")
+        || lower.ends_with(".mhtml")
+        || lower.ends_with(".mht")
+        || crate::mime::looks_like_eml_or_mhtml(bytes).is_some()
+    {
+        let real = crate::real_extract::extract_real_email_bytes(bytes);
+        let detail_json = json!({
+            "extraction": real.status,
+            "reason": real.reason,
+            "rules_version": crate::real_extract::REAL_HTML_RULES_VERSION,
+        });
+        return Ok(ReextractOutcome {
+            extractor: "subvault-html",
+            normalization: "html-dom-2",
+            join_version: "html-block-1",
+            rules_version: crate::real_extract::REAL_HTML_RULES_VERSION,
+            role: "user_provided_html",
+            extraction_status: real.status,
+            reason: real.reason,
+            detail_json,
+            candidates: real.candidates,
+            adopt_amount_idx: real.adopt_amount_idx,
+            adopt_period_idx: real.adopt_period_idx,
+            hints: real.hints,
+        });
+    }
+
+    // 3. HTML
+    if base_mt == "text/html" || lower.ends_with(".html") || lower.ends_with(".htm") {
+        let real = match crate::html_dom::decode_html_bytes_general(bytes) {
+            Some((decoded, _)) => crate::real_extract::extract_real_html(&decoded),
+            None => crate::real_extract::RealBillExtraction {
+                status: "no_match",
+                reason: Some("invalid_utf8"),
+                page_count: 1,
+                candidates: Vec::new(),
+                adopt_amount_idx: None,
+                adopt_period_idx: None,
+                hints: crate::real_extract::ExtractedHints::default(),
+            },
+        };
+        let detail_json = json!({
+            "extraction": real.status,
+            "reason": real.reason,
+            "rules_version": crate::real_extract::REAL_HTML_RULES_VERSION,
+        });
+        return Ok(ReextractOutcome {
+            extractor: "subvault-html",
+            normalization: "html-dom-2",
+            join_version: "html-block-1",
+            rules_version: crate::real_extract::REAL_HTML_RULES_VERSION,
+            role: "user_provided_html",
+            extraction_status: real.status,
+            reason: real.reason,
+            detail_json,
+            candidates: real.candidates,
+            adopt_amount_idx: real.adopt_amount_idx,
+            adopt_period_idx: real.adopt_period_idx,
+            hints: real.hints,
+        });
+    }
+
+    // 4. XLSX statement
+    if base_mt == csv_ingest::XLSX_MEDIA_TYPE
+        || lower.ends_with(".xlsx")
+        || (csv_ingest::xlsx::has_zip_signature(bytes)
+            && csv_ingest::xlsx::inspect_zip(bytes).kind == csv_ingest::xlsx::ZipKind::XlsxWorkbook)
+    {
+        let stmt = csv_ingest::statement::parse_xlsx_statement(bytes);
+        let detail_json = json!({
+            "extraction": stmt.status,
+            "reason": stmt.reason,
+            "rules_version": csv_ingest::statement::REAL_CSV_RULES_VERSION,
+            "encoding": stmt.encoding,
+            "provider": stmt.provider,
+            "delimiter": stmt.delimiter.to_string(),
+            "sign_convention": stmt.sign_convention,
+            "total_rows": stmt.total_rows,
+            "candidate_count": stmt.candidates.len(),
+            "truncated": stmt.truncated,
+        });
+        return Ok(ReextractOutcome {
+            extractor: "subvault-csv",
+            normalization: "csv-bilingual-2",
+            join_version: "csv-rows-1",
+            rules_version: csv_ingest::statement::REAL_CSV_RULES_VERSION,
+            role: "user_provided_csv",
+            extraction_status: stmt.status,
+            reason: stmt.reason,
+            detail_json,
+            candidates: stmt.candidates,
+            adopt_amount_idx: stmt.adopt_amount_idx,
+            adopt_period_idx: None,
+            hints: stmt.hints,
+        });
+    }
+
+    // 5. CSV statement
+    if base_mt == "text/csv" || lower.ends_with(".csv") {
+        let stmt = csv_ingest::statement::parse_csv_statement(bytes);
+        let detail_json = json!({
+            "extraction": stmt.status,
+            "reason": stmt.reason,
+            "rules_version": csv_ingest::statement::REAL_CSV_RULES_VERSION,
+            "encoding": stmt.encoding,
+            "provider": stmt.provider,
+            "delimiter": stmt.delimiter.to_string(),
+            "sign_convention": stmt.sign_convention,
+            "total_rows": stmt.total_rows,
+            "candidate_count": stmt.candidates.len(),
+            "truncated": stmt.truncated,
+        });
+        return Ok(ReextractOutcome {
+            extractor: "subvault-csv",
+            normalization: "csv-bilingual-2",
+            join_version: "csv-rows-1",
+            rules_version: csv_ingest::statement::REAL_CSV_RULES_VERSION,
+            role: "user_provided_csv",
+            extraction_status: stmt.status,
+            reason: stmt.reason,
+            detail_json,
+            candidates: stmt.candidates,
+            adopt_amount_idx: stmt.adopt_amount_idx,
+            adopt_period_idx: None,
+            hints: stmt.hints,
+        });
+    }
+
+    // 6. Chinese 数电票 XML
+    if matches!(base_mt.as_str(), "application/xml" | "text/xml") || lower.ends_with(".xml") {
+        let real = extract_fapiao_xml_as_real(bytes);
+        let detail_json = json!({
+            "extraction": real.status,
+            "reason": real.reason,
+            "rules_version": REAL_XML_RULES_VERSION,
+        });
+        return Ok(ReextractOutcome {
+            extractor: "subvault-xml",
+            normalization: "xml-fapiao-1",
+            join_version: "xml-nodes-1",
+            rules_version: REAL_XML_RULES_VERSION,
+            role: "user_provided_fragment",
+            extraction_status: real.status,
+            reason: real.reason,
+            detail_json,
+            candidates: real.candidates,
+            adopt_amount_idx: real.adopt_amount_idx,
+            adopt_period_idx: real.adopt_period_idx,
+            hints: real.hints,
+        });
+    }
+
+    // 7. Plain text (.txt)
+    if base_mt == "text/plain" || lower.ends_with(".txt") {
+        let real = crate::real_extract::extract_real_text_bytes(bytes);
+        let detail_json = json!({
+            "extraction": real.status,
+            "reason": real.reason,
+            "rules_version": REAL_TEXT_RULES_VERSION,
+        });
+        return Ok(ReextractOutcome {
+            extractor: "subvault-text",
+            normalization: "text-lines-2",
+            join_version: "text-lines-1",
+            rules_version: REAL_TEXT_RULES_VERSION,
+            role: "user_provided_fragment",
+            extraction_status: real.status,
+            reason: real.reason,
+            detail_json,
+            candidates: real.candidates,
+            adopt_amount_idx: real.adopt_amount_idx,
+            adopt_period_idx: real.adopt_period_idx,
+            hints: real.hints,
+        });
+    }
+
+    Err(Fail::new(
+        EXIT_REJECTED,
+        "Rejected",
+        "unsupported_reextract_format",
+    ))
+}
+
+fn reextract_single_source_in_session(
+    session: &Session,
+    source_id: &str,
+    command_id: &str,
+) -> Result<Value, Fail> {
+    let source = store::source_by_id_with_cipher(&session.conn, source_id, &session.cipher)
+        .map_err(|err| unseen_db(err, "source_lookup"))?
+        .ok_or_else(|| Fail::new(EXIT_REJECTED, "Rejected", "unknown_source"))?;
+    let Some(relpath) = canonical_object_relpath(&source.object_id) else {
+        return Err(Fail::new(
+            EXIT_RECOVERY,
+            "RecoveryRequired",
+            "object_id_rejected",
+        ));
+    };
+    let bytes = session
+        .cipher
+        .decrypt_object_to_vec(&source.object_id, &session.root.join(&relpath))
+        .map_err(|err| match err {
+            CryptoError::Io(io_err) => io_fail(io_err, "read_object"),
+            other => crate::model::cipher_tamper_fail(other, "decrypt_object"),
+        })?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    if hex_encode(&hasher.finalize()) != source.content_sha256 {
+        return Err(Fail::new(
+            EXIT_RECOVERY,
+            "RecoveryRequired",
+            "hash_mismatch",
+        ));
+    }
+    let display_name = store::first_display_name_for_source_with_cipher(
+        &session.conn,
+        &source.source_id,
+        &session.cipher,
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| format!("{}.bin", source.source_id));
+
+    let outcome = run_static_extractor_in_memory(&bytes, &source.media_type, &display_name)?;
+
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "reextract_begin"))?;
+
+    use rusqlite::OptionalExtension;
+    let existing_sv: Option<String> = tx
+        .query_row(
+            "SELECT source_version_id FROM source_versions WHERE source_id = ?1 ORDER BY rowid ASC LIMIT 1",
+            [&source.source_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| db_fail(err, "lookup_source_version"))?;
+
+    let source_version_id = if let Some(sv_id) = existing_sv {
+        sv_id
+    } else {
+        let sv_id = ids::random_id("sv_").map_err(|err| io_fail(err, "random"))?;
+        let enc_hash = session
+            .cipher
+            .encrypt_field(
+                "source_versions",
+                &sv_id,
+                "content_sha256",
+                &source.content_sha256,
+            )
+            .map_err(|err| crate::model::cipher_tamper_fail(err, "encrypt_version"))?;
+        tx.execute(
+            "INSERT INTO source_versions(source_version_id, source_id, object_id, content_sha256, byte_length, media_type, role, eml) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            rusqlite::params![
+                sv_id,
+                source.source_id,
+                source.object_id,
+                enc_hash,
+                source.byte_length,
+                source.media_type,
+                outcome.role
+            ],
+        )
+        .map_err(|err| db_fail(err, "insert_version"))?;
+        sv_id
+    };
+
+    let run_id = ids::random_id("run_").map_err(|err| io_fail(err, "random"))?;
+    let attempt_id = ids::random_id("att_").map_err(|err| io_fail(err, "random"))?;
+    let logical_key_plain = format!(
+        "reextract:{}:{}:{}",
+        source.source_id, run_id, outcome.rules_version
+    );
+    let stored_logical_key = session.cipher.dedup_key("logical_key", &logical_key_plain);
+    tx.execute(
+        "INSERT INTO extraction_runs(run_id, logical_key, source_version_id, source_id, extractor, extractor_version, normalization, join_version, rules_version, config_json, status) VALUES (?1, ?2, ?3, ?4, ?5, '1', ?6, ?7, ?8, '{}', 'succeeded')",
+        rusqlite::params![
+            run_id,
+            stored_logical_key,
+            source_version_id,
+            source.source_id,
+            outcome.extractor,
+            outcome.normalization,
+            outcome.join_version,
+            outcome.rules_version
+        ],
+    )
+    .map_err(|err| db_fail(err, "insert_run"))?;
+
+    let enc_detail = session
+        .cipher
+        .encrypt_field(
+            "extraction_attempts",
+            &attempt_id,
+            "detail_json",
+            &outcome.detail_json.to_string(),
+        )
+        .map_err(|err| crate::model::cipher_tamper_fail(err, "encrypt_attempt"))?;
+    tx.execute(
+        "INSERT INTO extraction_attempts(attempt_id, run_id, attempt_no, command_id, status, published, detail_json) VALUES (?1, ?2, 1, ?3, 'succeeded', 1, ?4)",
+        rusqlite::params![attempt_id, run_id, command_id, enc_detail],
+    )
+    .map_err(|err| db_fail(err, "insert_attempt"))?;
+
+    let mut candidate_ids = Vec::with_capacity(outcome.candidates.len());
+    for (ordinal, cand) in outcome.candidates.iter().enumerate() {
+        let candidate_id = ids::random_id("cand_").map_err(|err| io_fail(err, "random"))?;
+        let enc_excerpt = session
+            .cipher
+            .encrypt_field("candidates", &candidate_id, "excerpt", &cand.excerpt)
+            .map_err(|err| crate::model::cipher_tamper_fail(err, "encrypt_candidate"))?;
+        let enc_value = session
+            .cipher
+            .encrypt_field(
+                "candidates",
+                &candidate_id,
+                "value_json",
+                &Value::Object(cand.value.clone()).to_string(),
+            )
+            .map_err(|err| crate::model::cipher_tamper_fail(err, "encrypt_candidate"))?;
+        let enc_locator = session
+            .cipher
+            .encrypt_field(
+                "candidates",
+                &candidate_id,
+                "locator_json",
+                &cand.locator.to_string(),
+            )
+            .map_err(|err| crate::model::cipher_tamper_fail(err, "encrypt_candidate"))?;
+        tx.execute(
+            "INSERT INTO candidates(candidate_id, run_id, attempt_id, source_version_id, ordinal, kind, usable, excerpt, value_json, locator_json, adopted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+            rusqlite::params![
+                candidate_id,
+                run_id,
+                attempt_id,
+                source_version_id,
+                ordinal as i64,
+                cand.kind,
+                if cand.usable { 1 } else { 0 },
+                enc_excerpt,
+                enc_value,
+                enc_locator
+            ],
+        )
+        .map_err(|err| db_fail(err, "insert_candidate"))?;
+        candidate_ids.push(candidate_id);
+    }
+
+    // Strict human-edit guard on facts:
+    // - If an existing fact has ANY human decision (human_record / human_correct / undo), NEVER touch it.
+    // - If an existing fact has ONLY rule_adopt (0 human decisions), supersede cleanly when value changed
+    //   (or remove false-positive automated fact if new extraction refuses adoption).
+    // - If no fact exists for this slot and new extraction adopts one, adopt it cleanly.
+    let mut facts_adopted = 0usize;
+    let mut facts_superseded = 0usize;
+    let mut facts_removed_stale = 0usize;
+    let mut facts_preserved_human = 0usize;
+    let mut adopted_rows = Vec::new();
+
+    for (slot, cand_idx_opt) in [
+        ("stated_amount_paid", outcome.adopt_amount_idx),
+        ("stated_service_period", outcome.adopt_period_idx),
+    ] {
+        let existing: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT f.fact_id, f.value_json, \
+                 (SELECT COUNT(*) FROM decisions d WHERE d.fact_id = f.fact_id AND d.kind IN ('human_record', 'human_correct', 'undo')) \
+                 FROM facts f WHERE f.source_id = ?1 AND f.fact_type = ?2 ORDER BY f.rowid DESC LIMIT 1",
+                rusqlite::params![source.source_id, slot],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|err| db_fail(err, "lookup_existing_fact"))?;
+
+        match (existing, cand_idx_opt) {
+            (Some((old_fact_id, old_enc_val, 0)), Some(idx)) => {
+                let new_cand = &outcome.candidates[idx];
+                let old_plain = session
+                    .cipher
+                    .decrypt_field("facts", &old_fact_id, "value_json", &old_enc_val)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let same_value = match (slot, old_plain) {
+                    ("stated_amount_paid", Some(ref ov)) => {
+                        ov["amount_text"].as_str()
+                            == new_cand.value.get("amount_text").and_then(Value::as_str)
+                            && ov["currency"].as_str()
+                                == new_cand.value.get("currency").and_then(Value::as_str)
+                    }
+                    ("stated_service_period", Some(ref ov)) => {
+                        ov["period_start"].as_str()
+                            == new_cand.value.get("period_start").and_then(Value::as_str)
+                            && ov["period_end"].as_str()
+                                == new_cand.value.get("period_end").and_then(Value::as_str)
+                    }
+                    _ => false,
+                };
+                if !same_value {
+                    tx.execute("DELETE FROM decisions WHERE fact_id = ?1", [&old_fact_id])
+                        .map_err(|err| db_fail(err, "supersede_decision"))?;
+                    tx.execute("DELETE FROM facts WHERE fact_id = ?1", [&old_fact_id])
+                        .map_err(|err| db_fail(err, "supersede_fact"))?;
+                    let draft = decide::StatedDraft {
+                        candidate_id: &candidate_ids[idx],
+                        kind: &new_cand.kind,
+                        value: &new_cand.value,
+                    };
+                    let mut created = decide::adopt_statements(
+                        &tx,
+                        command_id,
+                        &source.source_id,
+                        &source_version_id,
+                        &run_id,
+                        outcome.rules_version,
+                        &[draft],
+                        &session.cipher,
+                    )?;
+                    facts_superseded += created.len();
+                    adopted_rows.append(&mut created);
+                }
+            }
+            (Some((old_fact_id, _, 0)), None) => {
+                tx.execute("DELETE FROM decisions WHERE fact_id = ?1", [&old_fact_id])
+                    .map_err(|err| db_fail(err, "remove_stale_decision"))?;
+                tx.execute("DELETE FROM facts WHERE fact_id = ?1", [&old_fact_id])
+                    .map_err(|err| db_fail(err, "remove_stale_fact"))?;
+                facts_removed_stale += 1;
+            }
+            (Some(_), _) => {
+                facts_preserved_human += 1;
+            }
+            (None, Some(idx)) => {
+                let new_cand = &outcome.candidates[idx];
+                let draft = decide::StatedDraft {
+                    candidate_id: &candidate_ids[idx],
+                    kind: &new_cand.kind,
+                    value: &new_cand.value,
+                };
+                let mut created = decide::adopt_statements(
+                    &tx,
+                    command_id,
+                    &source.source_id,
+                    &source_version_id,
+                    &run_id,
+                    outcome.rules_version,
+                    &[draft],
+                    &session.cipher,
+                )?;
+                facts_adopted += created.len();
+                adopted_rows.append(&mut created);
+            }
+            (None, None) => {}
+        }
+    }
+
+    let annotations_updated = store::refresh_annotation_hints_with_cipher(
+        &tx,
+        &source.source_id,
+        &outcome.hints,
+        now_ms(),
+        &session.cipher,
+    )
+    .map_err(|err| db_fail(err, "refresh_annotation"))?;
+
+    tx.commit()
+        .map_err(|err| db_fail(err, "reextract_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+
+    Ok(json!({
+        "source_id": source.source_id,
+        "run_id": run_id,
+        "extractor": outcome.extractor,
+        "rules_version": outcome.rules_version,
+        "extraction": outcome.extraction_status,
+        "reason": outcome.reason,
+        "candidate_count": candidate_ids.len(),
+        "candidate_ids": candidate_ids,
+        "facts_adopted": facts_adopted,
+        "facts_superseded": facts_superseded,
+        "facts_removed_stale": facts_removed_stale,
+        "facts_preserved_human": facts_preserved_human,
+        "annotations_updated": annotations_updated,
+        "facts": adopted_rows.iter().map(|r| json!({
+            "fact_id": r.fact_id,
+            "decision_id": r.decision_id,
+            "candidate_id": r.candidate_id,
+            "fact_type": r.fact_type,
+            "revision": 1,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 pub(crate) fn source_sha256(
@@ -3362,6 +4574,14 @@ fn finish_session(
     };
     let conn = open_writer(path)?;
     let cipher = unlock_cipher(&conn, vault_format, protection, auth)?;
+    if vault_format >= 6 {
+        let has_mail_tables = store::table_exists(&conn, "mail_accounts").unwrap_or(false)
+            && store::table_exists(&conn, "mail_sync_items").unwrap_or(false);
+        if !has_mail_tables {
+            store::ensure_mail_tables(&conn).map_err(|err| unseen_db(err, "ensure_mail_tables"))?;
+            let _ = store::checkpoint(&conn);
+        }
+    }
     Ok(Session {
         root: path.to_path_buf(),
         _lock: lock,
@@ -4997,6 +6217,2638 @@ fn unsupported_fs(magic: i64) -> Fail {
     .extra("created_new_vault", json!(false))
 }
 
+// --- Format 6 Read-Only Mail Sync Orchestration ---
+
+const MAX_MAIL_SYNC_BATCH: usize = 300;
+const MAX_MAIL_PREVIEW_ITEMS: usize = 300;
+
+/// Plain TCP IMAP is strictly forbidden for all remote hosts.
+/// Allowed ONLY for `127.0.0.1` loopback during unit tests (`cfg(test)`) or when
+/// automated integration tests explicitly opt in via `SUBVAULT_TEST_PLAIN_IMAP=1`.
+pub(crate) fn allow_loopback_plain_imap(host: &str) -> bool {
+    if host.trim() != "127.0.0.1" {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        std::env::var("SUBVAULT_TEST_PLAIN_IMAP").as_deref() != Ok("0")
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var("SUBVAULT_TEST_PLAIN_IMAP").as_deref() == Ok("1")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MailAccountPublic {
+    pub account_id: String,
+    pub provider: String,
+    pub label: String,
+    pub default_account_label: Option<String>,
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_saved_secret: bool,
+    pub save_secret: bool,
+    pub mailbox: String,
+    pub proxy_url: Option<String>,
+    pub default_days: u32,
+    pub search_query: Option<String>,
+    pub extract_pdf_attachments: bool,
+    pub last_sync_at: Option<i64>,
+    pub last_sync_summary: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl MailAccountPublic {
+    pub fn from_row(row: &store::MailAccountRow) -> Self {
+        Self {
+            account_id: row.account_id.clone(),
+            provider: row.provider.clone(),
+            label: row.label.clone(),
+            default_account_label: row.default_account_label.clone(),
+            enabled: row.enabled,
+            host: row.host.clone(),
+            port: row.port,
+            username: row.username.clone(),
+            has_saved_secret: row.secret.as_deref().is_some_and(|s| !s.is_empty()),
+            save_secret: row.save_secret,
+            mailbox: row.mailbox.clone(),
+            proxy_url: row.proxy_url.clone(),
+            default_days: row.default_days,
+            search_query: row.search_query.clone(),
+            extract_pdf_attachments: row.extract_pdf_attachments,
+            last_sync_at: row.last_sync_at,
+            last_sync_summary: row.last_sync_summary.clone(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "account_id": self.account_id,
+            "provider": self.provider,
+            "label": self.label,
+            "default_account_label": self.default_account_label,
+            "enabled": self.enabled,
+            "host": self.host,
+            "port": self.port,
+            "username": self.username,
+            "has_saved_secret": self.has_saved_secret,
+            "save_secret": self.save_secret,
+            "mailbox": self.mailbox,
+            "proxy_url": self.proxy_url,
+            "default_days": self.default_days,
+            "search_query": self.search_query,
+            "extract_pdf_attachments": self.extract_pdf_attachments,
+            "last_sync_at": self.last_sync_at,
+            "last_sync_summary": self.last_sync_summary,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
+pub struct SaveMailAccountRequest {
+    pub vault: PathBuf,
+    pub auth: AuthInput,
+    pub account_id: Option<String>,
+    pub provider: String,
+    pub label: String,
+    pub default_account_label: Option<String>,
+    pub enabled: bool,
+    pub allow_duplicate: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub secret: Option<Zeroizing<String>>,
+    pub save_secret: bool,
+    pub mailbox: String,
+    pub proxy_url: Option<String>,
+    pub default_days: u32,
+    pub search_query: Option<String>,
+    pub extract_pdf_attachments: bool,
+}
+
+pub enum MailTestTarget {
+    SavedAccount {
+        vault: PathBuf,
+        auth: AuthInput,
+        account_id: String,
+        temp_secret: Option<Zeroizing<String>>,
+        provider_override: Option<String>,
+        host_override: Option<String>,
+        port_override: Option<u16>,
+        username_override: Option<String>,
+        proxy_override: Option<Option<String>>,
+    },
+    Inline {
+        provider: String,
+        host: String,
+        port: u16,
+        username: String,
+        secret: Zeroizing<String>,
+        proxy_url: Option<String>,
+    },
+}
+
+pub struct MailPreviewParams {
+    pub vault: PathBuf,
+    pub auth: AuthInput,
+    pub account_id: String,
+    pub temp_secret: Option<Zeroizing<String>>,
+    pub mailbox: Option<String>,
+    pub days: Option<u32>,
+    pub search_query: Option<String>,
+    pub max_items: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MailPreviewEntry {
+    pub uid: u32,
+    pub size_bytes: u64,
+    pub internal_date: String,
+    pub date_iso: Option<String>,
+    pub from: String,
+    pub subject: String,
+    pub message_id: Option<String>,
+    pub has_pdf_attachment: bool,
+    pub already_synced: bool,
+}
+
+impl MailPreviewEntry {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "uid": self.uid,
+            "size_bytes": self.size_bytes,
+            "internal_date": self.internal_date,
+            "date_iso": self.date_iso,
+            "from": self.from,
+            "subject": self.subject,
+            "message_id": self.message_id,
+            "has_pdf_attachment": self.has_pdf_attachment,
+            "already_synced": self.already_synced,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MailAccountPreview {
+    pub account_id: String,
+    pub mailbox: String,
+    pub uidvalidity: u32,
+    pub total_matched: usize,
+    pub items: Vec<MailPreviewEntry>,
+}
+
+pub struct MailSyncParams {
+    pub vault: PathBuf,
+    pub auth: AuthInput,
+    pub account_id: String,
+    pub temp_secret: Option<Zeroizing<String>>,
+    pub mailbox: Option<String>,
+    pub uids: Vec<u32>,
+    pub extract_pdf_attachments: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MailSyncResult {
+    pub account_id: String,
+    pub mailbox: String,
+    pub uidvalidity: u32,
+    pub synced_count: usize,
+    pub pdf_attachment_count: usize,
+    pub reused_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub entries: Vec<Value>,
+}
+
+pub struct SyncMailCliRequest {
+    pub vault: PathBuf,
+    pub account_id: Option<String>,
+    pub all: bool,
+    pub mailbox: Option<String>,
+    pub days: Option<u32>,
+    pub query: Option<String>,
+    pub max_items: Option<usize>,
+    pub dry_run: bool,
+    pub mail_secret_file: Option<PathBuf>,
+    pub mail_secret_stdin: bool,
+    pub auth: AuthInput,
+}
+
+pub(crate) struct ResolvedMailSyncPlan {
+    pub account: store::MailAccountRow,
+    pub connect_cfg: crate::mail_imap::MailConnectConfig,
+    pub mailbox: String,
+    pub uids: Vec<u32>,
+    pub extract_pdf_attachments: bool,
+}
+
+fn map_mail_error(err: crate::mail_imap::MailError) -> Fail {
+    let code = match err.code {
+        "mail_auth_failed" => EXIT_AUTH,
+        "mail_mailbox_not_found" | "mail_too_large" | "mail_bad_config" => EXIT_REJECTED,
+        _ => EXIT_NOT_PRESERVED,
+    };
+    Fail::new(code, "MailError", err.code)
+        .extra("mail_error", json!(err.message))
+        .extra("new_effect", json!(false))
+}
+
+fn normalize_mail_provider(raw: &str) -> Result<String, Fail> {
+    let p = raw.trim().to_ascii_lowercase();
+    let norm = if p.is_empty() { "custom" } else { p.as_str() };
+    match norm {
+        "gmail" | "qq" | "163" | "126" | "icloud" | "tencent_exmail" | "ali_exmail"
+        | "fastmail" | "outlook" | "custom" => Ok(norm.to_string()),
+        _ => Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_provider")),
+    }
+}
+
+fn validate_mail_host(raw: &str) -> Result<String, Fail> {
+    let host = raw.trim();
+    if host.is_empty()
+        || host.len() > 253
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_host"));
+    }
+    Ok(host.to_string())
+}
+
+fn validate_mail_username(raw: &str) -> Result<String, Fail> {
+    let user = raw.trim();
+    if user.is_empty() || user.len() > 320 || user.chars().any(|c| c.is_control()) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_username"));
+    }
+    Ok(user.to_string())
+}
+
+fn clean_opt_mail_text(raw: Option<String>, max_len: usize) -> Result<Option<String>, Fail> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_len || trimmed.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_field"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_mail_account_id(id: &str) -> Result<(), Fail> {
+    if id.is_empty() || !is_command_id(id) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_account_id"));
+    }
+    Ok(())
+}
+
+pub fn list_mail_accounts(
+    vault: &Path,
+    auth: &AuthInput,
+) -> Result<(Vec<MailAccountPublic>, Option<ProtectionMode>), Fail> {
+    let session = open_real_session(vault, auth)?;
+    let rows = store::list_mail_accounts_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| unseen_db(err, "list_mail_accounts"))?;
+    let accounts = rows.iter().map(MailAccountPublic::from_row).collect();
+    Ok((accounts, session.protection))
+}
+
+pub fn save_mail_account(req: SaveMailAccountRequest) -> Result<MailAccountPublic, Fail> {
+    let provider = normalize_mail_provider(&req.provider)?;
+    let host = validate_mail_host(&req.host)?;
+    if req.port == 0 {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_port"));
+    }
+    let username = validate_mail_username(&req.username)?;
+    let label_raw = req.label.trim();
+    let label = if label_raw.is_empty() {
+        username.clone()
+    } else if label_raw.len() > 200 || label_raw.chars().any(|c| c.is_control()) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_label"));
+    } else {
+        label_raw.to_string()
+    };
+    let mailbox_raw = req.mailbox.trim();
+    let mailbox = if mailbox_raw.is_empty() {
+        "INBOX".to_string()
+    } else if mailbox_raw.len() > 256 || mailbox_raw.chars().any(|c| c.is_control()) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_mailbox"));
+    } else {
+        mailbox_raw.to_string()
+    };
+    let proxy_url = clean_opt_mail_text(req.proxy_url, 512)?;
+    let search_query = clean_opt_mail_text(req.search_query, 512)?;
+    let default_account_label = clean_opt_mail_text(req.default_account_label, 200)?;
+
+    let session = open_real_session(&req.vault, &req.auth)?;
+    let existing = match req
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => {
+            validate_mail_account_id(id)?;
+            store::get_mail_account_with_cipher(&session.conn, id, &session.cipher)
+                .map_err(|err| unseen_db(err, "get_mail_account"))?
+        }
+        None => None,
+    };
+
+    let account_id = match req
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => ids::random_id("mail_").map_err(|err| io_fail(err, "random"))?,
+    };
+
+    if !req.allow_duplicate {
+        let existing_all = store::list_mail_accounts_with_cipher(&session.conn, &session.cipher)
+            .map_err(|err| unseen_db(err, "list_mail_accounts"))?;
+        let norm_mb = |m: &str| {
+            let t = m.trim();
+            if t.eq_ignore_ascii_case("INBOX") {
+                "INBOX".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let target_key = (
+            host.to_ascii_lowercase(),
+            req.port,
+            username.to_ascii_lowercase(),
+            norm_mb(&mailbox),
+        );
+        if let Some(dup) = existing_all.iter().find(|other| {
+            other.account_id != account_id
+                && (
+                    other.host.to_ascii_lowercase(),
+                    other.port,
+                    other.username.to_ascii_lowercase(),
+                    norm_mb(&other.mailbox),
+                ) == target_key
+        }) {
+            return Err(
+                Fail::new(EXIT_REJECTED, "Rejected", "duplicate_mail_account")
+                    .extra("new_effect", json!(false))
+                    .extra("existing_account_id", json!(dup.account_id)),
+            );
+        }
+    }
+
+    let resolved_secret = if !req.save_secret {
+        None
+    } else {
+        let incoming_norm = req
+            .secret
+            .as_deref()
+            .map(|s| crate::mail_imap::normalize_secret_for_provider(&provider, s))
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
+        match incoming_norm {
+            Some(sec) => Some(sec),
+            None => existing.as_ref().and_then(|e| e.secret.clone()),
+        }
+    };
+
+    let now = now_ms();
+    let row = store::MailAccountRow {
+        account_id,
+        provider,
+        label,
+        default_account_label,
+        enabled: req.enabled,
+        host,
+        port: req.port,
+        username,
+        secret: resolved_secret,
+        save_secret: req.save_secret,
+        mailbox,
+        proxy_url,
+        default_days: req.default_days.min(3650),
+        search_query,
+        extract_pdf_attachments: req.extract_pdf_attachments,
+        last_sync_at: existing.as_ref().and_then(|e| e.last_sync_at),
+        last_sync_summary: existing.as_ref().and_then(|e| e.last_sync_summary.clone()),
+        created_at: existing.as_ref().map_or(now, |e| e.created_at),
+        updated_at: now,
+    };
+
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "mail_account_begin"))?;
+    store::upsert_mail_account_with_cipher(&tx, &row, &session.cipher)
+        .map_err(|err| db_fail(err, "upsert_mail_account"))?;
+    tx.commit()
+        .map_err(|err| db_fail(err, "mail_account_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok(MailAccountPublic::from_row(&row))
+}
+
+pub fn delete_mail_account(vault: &Path, account_id: &str, auth: &AuthInput) -> Result<bool, Fail> {
+    let id = account_id.trim();
+    validate_mail_account_id(id)?;
+    let session = open_real_session(vault, auth)?;
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "mail_delete_begin"))?;
+    let deleted = store::delete_mail_account_with_cipher(&tx, id, &session.cipher)
+        .map_err(|err| db_fail(err, "delete_mail_account"))?;
+    tx.commit()
+        .map_err(|err| db_fail(err, "mail_delete_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok(deleted)
+}
+
+pub(crate) fn load_mail_account_row(
+    vault: &Path,
+    account_id: &str,
+    auth: &AuthInput,
+) -> Result<store::MailAccountRow, Fail> {
+    let id = account_id.trim();
+    validate_mail_account_id(id)?;
+    let session = open_real_session(vault, auth)?;
+    store::get_mail_account_with_cipher(&session.conn, id, &session.cipher)
+        .map_err(|err| unseen_db(err, "get_mail_account"))?
+        .ok_or_else(|| {
+            Fail::new(EXIT_REJECTED, "Rejected", "mail_account_not_found")
+                .extra("new_effect", json!(false))
+        })
+}
+
+fn build_mail_connect_config(
+    provider: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    secret_candidate: Option<&str>,
+    proxy_url: Option<String>,
+) -> Result<crate::mail_imap::MailConnectConfig, Fail> {
+    let norm_provider = normalize_mail_provider(provider)?;
+    let norm_host = validate_mail_host(host)?;
+    if port == 0 {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_mail_port"));
+    }
+    let norm_user = validate_mail_username(username)?;
+    let raw_secret = secret_candidate.unwrap_or("");
+    let norm_secret = crate::mail_imap::normalize_secret_for_provider(&norm_provider, raw_secret);
+    if norm_secret.is_empty() {
+        return Err(Fail::new(EXIT_AUTH, "KeyRequired", "mail_secret_required")
+            .extra("new_effect", json!(false)));
+    }
+    let clean_proxy = clean_opt_mail_text(proxy_url, 512)?;
+    let allow_plain = allow_loopback_plain_imap(&norm_host);
+    Ok(crate::mail_imap::MailConnectConfig {
+        provider: norm_provider,
+        host: norm_host,
+        port,
+        username: norm_user,
+        secret: norm_secret,
+        proxy_url: clean_proxy,
+        allow_insecure_loopback_plain: allow_plain,
+    })
+}
+
+pub(crate) fn resolve_mail_test_config(
+    target: MailTestTarget,
+) -> Result<crate::mail_imap::MailConnectConfig, Fail> {
+    match target {
+        MailTestTarget::SavedAccount {
+            vault,
+            auth,
+            account_id,
+            temp_secret,
+            provider_override,
+            host_override,
+            port_override,
+            username_override,
+            proxy_override,
+        } => {
+            let acc = load_mail_account_row(&vault, &account_id, &auth)?;
+            let provider = provider_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&acc.provider);
+            let host = host_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&acc.host);
+            let port = port_override.filter(|&p| p > 0).unwrap_or(acc.port);
+            let username = username_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&acc.username);
+            let proxy_url = match proxy_override {
+                Some(over) => over,
+                None => acc.proxy_url.clone(),
+            };
+            let secret = temp_secret
+                .as_deref()
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| acc.secret.as_deref().map(String::as_str));
+            build_mail_connect_config(provider, host, port, username, secret, proxy_url)
+        }
+        MailTestTarget::Inline {
+            provider,
+            host,
+            port,
+            username,
+            secret,
+            proxy_url,
+        } => build_mail_connect_config(&provider, &host, port, &username, Some(&secret), proxy_url),
+    }
+}
+
+pub fn test_mail_connection(
+    target: MailTestTarget,
+) -> Result<crate::mail_imap::TestConnectionResult, Fail> {
+    let cfg = resolve_mail_test_config(target)?;
+    crate::mail_imap::test_connection_and_list(&cfg).map_err(map_mail_error)
+}
+
+pub(crate) fn prepare_mail_preview(
+    params: &MailPreviewParams,
+) -> Result<
+    (
+        crate::mail_imap::MailConnectConfig,
+        crate::mail_imap::MailPreviewRequest,
+    ),
+    Fail,
+> {
+    let acc = load_mail_account_row(&params.vault, &params.account_id, &params.auth)?;
+    let secret = params
+        .temp_secret
+        .as_deref()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| acc.secret.as_deref().map(String::as_str));
+    let cfg = build_mail_connect_config(
+        &acc.provider,
+        &acc.host,
+        acc.port,
+        &acc.username,
+        secret,
+        acc.proxy_url.clone(),
+    )?;
+    let mailbox = params
+        .mailbox
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&acc.mailbox)
+        .to_string();
+    let raw_days = params.days.unwrap_or(acc.default_days);
+    let since_days = if raw_days == 0 {
+        None
+    } else {
+        Some(raw_days.min(3650))
+    };
+    let search_query = match &params.search_query {
+        Some(q) => {
+            let trimmed = q.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => acc.search_query.clone().filter(|s| !s.trim().is_empty()),
+    };
+    let max_items = params
+        .max_items
+        .unwrap_or(100)
+        .clamp(1, MAX_MAIL_PREVIEW_ITEMS);
+    let req = crate::mail_imap::MailPreviewRequest {
+        mailbox,
+        since_days,
+        search_query,
+        max_items,
+    };
+    Ok((cfg, req))
+}
+
+pub(crate) fn annotate_mail_preview_synced(
+    vault: &Path,
+    auth: &AuthInput,
+    account_id: &str,
+    raw: crate::mail_imap::MailPreviewResult,
+) -> Result<MailAccountPreview, Fail> {
+    let session = open_real_session(vault, auth)?;
+    let synced_uids = store::list_synced_uids_with_cipher(
+        &session.conn,
+        account_id,
+        &raw.mailbox,
+        raw.uidvalidity,
+        &session.cipher,
+    )
+    .map_err(|err| unseen_db(err, "list_synced_uids"))?;
+    let synced_mids = store::list_synced_message_id_hashes_with_cipher(
+        &session.conn,
+        account_id,
+        &raw.mailbox,
+        &session.cipher,
+    )
+    .map_err(|err| unseen_db(err, "list_synced_message_ids"))?;
+
+    let items = raw
+        .items
+        .into_iter()
+        .map(|item| {
+            let mid_synced = item
+                .message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .is_some_and(|mid| {
+                    synced_mids.contains(&store::mail_dedup_hash(
+                        &session.cipher,
+                        "mail_message_id",
+                        mid,
+                    ))
+                });
+            let already_synced = synced_uids.contains(&item.uid) || mid_synced;
+            MailPreviewEntry {
+                uid: item.uid,
+                size_bytes: item.size_bytes,
+                internal_date: item.internal_date,
+                date_iso: item.date_iso,
+                from: item.from,
+                subject: item.subject,
+                message_id: item.message_id,
+                has_pdf_attachment: item.has_pdf_attachment,
+                already_synced,
+            }
+        })
+        .collect();
+
+    Ok(MailAccountPreview {
+        account_id: account_id.to_string(),
+        mailbox: raw.mailbox,
+        uidvalidity: raw.uidvalidity,
+        total_matched: raw.total_matched,
+        items,
+    })
+}
+
+pub fn preview_mail_account(params: MailPreviewParams) -> Result<MailAccountPreview, Fail> {
+    let (cfg, req) = prepare_mail_preview(&params)?;
+    let raw = crate::mail_imap::preview_messages(&cfg, &req).map_err(map_mail_error)?;
+    annotate_mail_preview_synced(&params.vault, &params.auth, &params.account_id, raw)
+}
+
+pub(crate) fn prepare_mail_sync_plan(
+    params: &MailSyncParams,
+) -> Result<ResolvedMailSyncPlan, Fail> {
+    let acc = load_mail_account_row(&params.vault, &params.account_id, &params.auth)?;
+    let secret = params
+        .temp_secret
+        .as_deref()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| acc.secret.as_deref().map(String::as_str));
+    let connect_cfg = build_mail_connect_config(
+        &acc.provider,
+        &acc.host,
+        acc.port,
+        &acc.username,
+        secret,
+        acc.proxy_url.clone(),
+    )?;
+    let mailbox = params
+        .mailbox
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&acc.mailbox)
+        .to_string();
+    let mut seen = BTreeSet::new();
+    let mut uids = Vec::new();
+    for &u in &params.uids {
+        if u > 0 && seen.insert(u) {
+            uids.push(u);
+            if uids.len() >= MAX_MAIL_SYNC_BATCH {
+                break;
+            }
+        }
+    }
+    let extract_pdf_attachments = params
+        .extract_pdf_attachments
+        .unwrap_or(acc.extract_pdf_attachments);
+    Ok(ResolvedMailSyncPlan {
+        account: acc,
+        connect_cfg,
+        mailbox,
+        uids,
+        extract_pdf_attachments,
+    })
+}
+
+struct MailSyncTempDir(PathBuf);
+
+impl MailSyncTempDir {
+    fn create() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "subvault-mail-sync-{}",
+            ids::random_id("tmp_").unwrap_or_else(|_| "0".into())
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&path)?;
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for MailSyncTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn truncate_utf8_on_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn sanitize_mail_filename(raw: &str, fallback_stem: &str, required_ext: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(['.', ' ']);
+    let stem_raw = if trimmed
+        .to_ascii_lowercase()
+        .ends_with(&required_ext.to_ascii_lowercase())
+    {
+        &trimmed[..trimmed.len() - required_ext.len()]
+    } else {
+        trimmed
+    };
+    let stem_clean = stem_raw.trim_matches(['.', ' ']);
+    let max_stem = 170usize.saturating_sub(required_ext.len());
+    let bounded_stem = truncate_utf8_on_boundary(stem_clean, max_stem).trim_matches(['.', ' ']);
+    let chosen_stem = if bounded_stem.is_empty()
+        || bounded_stem == "."
+        || bounded_stem == ".."
+        || ids::is_windows_reserved_name(bounded_stem)
+    {
+        fallback_stem
+    } else {
+        bounded_stem
+    };
+    let candidate = format!("{chosen_stem}{required_ext}");
+    if is_display_name(&candidate) {
+        candidate
+    } else {
+        format!("{fallback_stem}{required_ext}")
+    }
+}
+
+fn sender_display_hint(from: Option<&str>) -> Option<String> {
+    let raw = from?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((before, _)) = raw.split_once('<') {
+        let name = before.trim().trim_matches('"').trim_matches('\'').trim();
+        if !name.is_empty() && !name.contains('@') && name.len() <= 100 {
+            return Some(name.to_string());
+        }
+    }
+    let email_part = raw
+        .split_once('<')
+        .and_then(|(_, rest)| rest.split_once('>').map(|(e, _)| e))
+        .unwrap_or(raw)
+        .trim();
+    let (_, domain) = email_part.split_once('@')?;
+    let domain_lower = domain.trim().to_ascii_lowercase();
+    let labels: Vec<&str> = domain_lower.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let root = labels[labels.len() - 2];
+    if matches!(
+        root,
+        "gmail" | "qq" | "163" | "126" | "icloud" | "me" | "outlook" | "hotmail" | "yahoo" | "live"
+    ) {
+        return None;
+    }
+    let mut chars = root.chars();
+    let first = chars.next()?;
+    Some(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()))
+}
+
+fn parse_rfc2822_date_iso(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(d) = crate::real_extract::parse_date_token(text) {
+        return Some(d);
+    }
+    let cleaned = text.replace(',', " ");
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    for win in tokens.windows(3) {
+        let Ok(day) = win[0].parse::<u32>() else {
+            continue;
+        };
+        if !(1..=31).contains(&day) {
+            continue;
+        }
+        let month = match win[1].to_ascii_lowercase().as_str() {
+            "jan" | "january" => 1u32,
+            "feb" | "february" => 2,
+            "mar" | "march" => 3,
+            "apr" | "april" => 4,
+            "may" => 5,
+            "jun" | "june" => 6,
+            "jul" | "july" => 7,
+            "aug" | "august" => 8,
+            "sep" | "sept" | "september" => 9,
+            "oct" | "october" => 10,
+            "nov" | "november" => 11,
+            "dec" | "december" => 12,
+            _ => continue,
+        };
+        let Ok(year) = win[2].parse::<u32>() else {
+            continue;
+        };
+        if !(1970..=2199).contains(&year) {
+            continue;
+        }
+        let candidate = format!("{year:04}-{month:02}-{day:02}");
+        if let Some(valid) = crate::real_extract::parse_date_token(&candidate) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+fn seed_pdf_attachment_metadata(
+    vault: &Path,
+    auth: &AuthInput,
+    pdf_source_id: &str,
+    parent_vendor: Option<&str>,
+    parent_bill_date: Option<&str>,
+    parent_account_label: Option<&str>,
+    provenance_subject: &str,
+) -> Result<(), Fail> {
+    let session = open_real_session(vault, auth)?;
+    let existing = store::get_annotation_with_cipher(&session.conn, pdf_source_id, &session.cipher)
+        .map_err(|err| unseen_db(err, "get_pdf_annotation"))?;
+    if existing.as_ref().is_some_and(|a| a.user_edited) {
+        return Ok(());
+    }
+    let mut ann = existing.unwrap_or_else(|| store::SourceAnnotation {
+        source_id: pdf_source_id.to_string(),
+        billing_cycle: "unknown".into(),
+        asset_kind: "general".into(),
+        reimburse_status: "none".into(),
+        ..Default::default()
+    });
+    let is_blank = |opt: &Option<String>| opt.as_deref().is_none_or(|s| s.trim().is_empty());
+    let mut changed = false;
+
+    if is_blank(&ann.vendor) {
+        if let Some(v) = parent_vendor.map(str::trim).filter(|s| !s.is_empty()) {
+            ann.vendor = Some(v.to_string());
+            changed = true;
+        }
+    }
+    if is_blank(&ann.bill_date) {
+        if let Some(d) = parent_bill_date
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(crate::real_extract::parse_date_token)
+        {
+            ann.bill_date = Some(d);
+            changed = true;
+        }
+    }
+    if is_blank(&ann.account_label) {
+        if let Some(a) = parent_account_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ann.account_label = Some(a.to_string());
+            changed = true;
+        }
+    }
+    if is_blank(&ann.notes) {
+        let clean_subj: String = provenance_subject
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let subj_short = clean_subj.split_whitespace().collect::<Vec<_>>().join(" ");
+        let subj_bounded = truncate_utf8_on_boundary(&subj_short, 160);
+        if !subj_bounded.is_empty() {
+            ann.notes = Some(format!("来自邮件附件：{subj_bounded}"));
+            changed = true;
+        }
+    }
+
+    if changed {
+        ann.updated_at = now_ms();
+        let tx = session
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| db_fail(err, "seed_pdf_begin"))?;
+        store::upsert_annotation_with_cipher(&tx, &ann, &session.cipher)
+            .map_err(|err| db_fail(err, "seed_pdf_annotation"))?;
+        tx.commit().map_err(|err| db_fail(err, "seed_pdf_commit"))?;
+        let _ = store::checkpoint(&session.conn);
+    }
+    Ok(())
+}
+
+fn seed_email_account_label(
+    vault: &Path,
+    auth: &AuthInput,
+    source_id: &str,
+    fallback_label: Option<&str>,
+    override_auto: bool,
+) -> Result<(), Fail> {
+    let Some(lbl) = fallback_label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let session = open_real_session(vault, auth)?;
+    let existing = store::get_annotation_with_cipher(&session.conn, source_id, &session.cipher)
+        .map_err(|err| unseen_db(err, "get_email_annotation"))?;
+    if existing.as_ref().is_some_and(|a| {
+        a.user_edited
+            || (!override_auto
+                && a.account_label
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
+    }) {
+        return Ok(());
+    }
+    let mut ann = existing.unwrap_or_else(|| store::SourceAnnotation {
+        source_id: source_id.to_string(),
+        billing_cycle: "unknown".into(),
+        asset_kind: "general".into(),
+        reimburse_status: "none".into(),
+        ..Default::default()
+    });
+    ann.account_label = Some(lbl.to_string());
+    ann.updated_at = now_ms();
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "seed_email_label_begin"))?;
+    store::upsert_annotation_with_cipher(&tx, &ann, &session.cipher)
+        .map_err(|err| db_fail(err, "seed_email_label"))?;
+    tx.commit()
+        .map_err(|err| db_fail(err, "seed_email_label_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok(())
+}
+
+fn resolve_mail_default_label(account: &store::MailAccountRow) -> Option<String> {
+    account
+        .default_account_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let lbl = account.label.trim();
+            if !lbl.is_empty() {
+                Some(lbl.to_string())
+            } else {
+                let u = account.username.trim();
+                if !u.is_empty() {
+                    Some(u.to_string())
+                } else {
+                    None
+                }
+            }
+        })
+}
+
+pub(crate) fn ingest_fetched_mail_messages(
+    vault: &Path,
+    auth: &AuthInput,
+    plan: &ResolvedMailSyncPlan,
+    uidvalidity: u32,
+    fetched: Vec<Result<crate::mail_imap::FetchedMessage, (u32, crate::mail_imap::MailError)>>,
+) -> Result<MailSyncResult, Fail> {
+    let tmp_guard = MailSyncTempDir::create().map_err(|err| io_fail(err, "mail_sync_temp_dir"))?;
+    let batch_id = ids::random_id("b_").map_err(|err| io_fail(err, "random"))?;
+
+    let mut synced_count = 0usize;
+    let mut pdf_attachment_count = 0usize;
+    let mut reused_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut entries: Vec<Value> = Vec::new();
+    let mut to_record: Vec<(u32, Option<String>, Option<String>)> = Vec::new();
+
+    for item in fetched {
+        let msg = match item {
+            Ok(m) => m,
+            Err((uid, err)) => {
+                if err.code == "mail_too_large" {
+                    skipped_count += 1;
+                    entries.push(json!({
+                        "uid": uid,
+                        "kind": "email",
+                        "status": "skipped",
+                        "error": err.code,
+                        "message": err.message,
+                    }));
+                } else {
+                    failed_count += 1;
+                    entries.push(json!({
+                        "uid": uid,
+                        "kind": "email",
+                        "status": "failed",
+                        "error": err.code,
+                        "message": err.message,
+                    }));
+                }
+                continue;
+            }
+        };
+
+        if msg.raw_eml.is_empty() || msg.raw_eml.len() > crate::mail_imap::MAX_MAIL_BYTES {
+            skipped_count += 1;
+            entries.push(json!({
+                "uid": msg.uid,
+                "kind": "email",
+                "status": "skipped",
+                "error": "mail_too_large",
+                "message": "邮件体积为空或超出单封 8 MiB 上限，已跳过",
+            }));
+            continue;
+        }
+
+        let parsed = crate::mime::parse_email_or_mhtml(&msg.raw_eml);
+        let subject = parsed
+            .as_ref()
+            .and_then(|p| p.headers.subject.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let message_id = parsed.as_ref().and_then(|p| p.headers.message_id.clone());
+        let eml_filename = sanitize_mail_filename(
+            subject.as_deref().unwrap_or(""),
+            &format!("mail-{}", msg.uid),
+            ".eml",
+        );
+        let msg_dir = tmp_guard.0.join(format!("m_{}", msg.uid));
+        if let Err(err) = fs::create_dir_all(&msg_dir) {
+            failed_count += 1;
+            entries.push(json!({
+                "uid": msg.uid,
+                "kind": "email",
+                "filename": eml_filename,
+                "status": "failed",
+                "error": "temp_dir_failed",
+                "message": err.to_string(),
+            }));
+            continue;
+        }
+        let eml_path = msg_dir.join(&eml_filename);
+        if let Err(err) = fs::write(&eml_path, &msg.raw_eml) {
+            failed_count += 1;
+            entries.push(json!({
+                "uid": msg.uid,
+                "kind": "email",
+                "filename": eml_filename,
+                "status": "failed",
+                "error": "temp_write_failed",
+                "message": err.to_string(),
+            }));
+            continue;
+        }
+
+        let eml_cmd = ids::random_id("mail_").unwrap_or_else(|_| format!("mail_{}", msg.uid));
+        let eml_rep = submit_email(HtmlRequest {
+            vault: vault.to_path_buf(),
+            command_id: eml_cmd,
+            source: eml_path,
+            batch_id: Some(batch_id.clone()),
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        });
+        if eml_rep.code != EXIT_OK {
+            failed_count += 1;
+            entries.push(json!({
+                "uid": msg.uid,
+                "kind": "email",
+                "filename": eml_filename,
+                "subject": subject,
+                "status": "failed",
+                "error": eml_rep.body["reason"].as_str().unwrap_or("email_ingest_failed"),
+                "detail": eml_rep.body,
+            }));
+            continue;
+        }
+
+        let eml_source_id = eml_rep.body["source_id"].as_str().map(str::to_string);
+        let eml_reused = eml_rep.body["storage_reused"].as_bool().unwrap_or(false)
+            || eml_rep.body["source_reused"].as_bool().unwrap_or(false)
+            || eml_rep.body["outcome"].as_str() == Some("AlreadyPreserved");
+        let explicit_default_label = plan
+            .account
+            .default_account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let default_mail_label = resolve_mail_default_label(&plan.account);
+        if eml_reused {
+            reused_count += 1;
+        } else {
+            synced_count += 1;
+            if let Some(ref sid) = eml_source_id {
+                let _ = seed_email_account_label(
+                    vault,
+                    auth,
+                    sid,
+                    default_mail_label.as_deref(),
+                    explicit_default_label.is_some(),
+                );
+            }
+        }
+        entries.push(json!({
+            "uid": msg.uid,
+            "kind": "email",
+            "filename": eml_filename,
+            "subject": subject,
+            "source_id": eml_source_id,
+            "reused": eml_reused,
+            "status": if eml_reused { "reused" } else { "synced" },
+            "extraction": eml_rep.body["extraction"],
+        }));
+        to_record.push((msg.uid, message_id, eml_source_id.clone()));
+
+        if plan.extract_pdf_attachments {
+            if let Some(ref parsed_mail) = parsed {
+                let pdfs = parsed_mail.pdf_attachments();
+                if !pdfs.is_empty() {
+                    let parent_ann = eml_source_id.as_deref().and_then(|sid| {
+                        open_real_session(vault, auth).ok().and_then(|s| {
+                            store::get_annotation_with_cipher(&s.conn, sid, &s.cipher)
+                                .ok()
+                                .flatten()
+                        })
+                    });
+                    let parent_hints =
+                        crate::real_extract::extract_real_email_bytes(&msg.raw_eml).hints;
+                    let parent_vendor = parent_ann
+                        .as_ref()
+                        .and_then(|a| a.vendor.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| parent_hints.vendor.clone().filter(|s| !s.trim().is_empty()))
+                        .or_else(|| sender_display_hint(parsed_mail.headers.from.as_deref()));
+                    let parent_bill_date = parent_ann
+                        .as_ref()
+                        .and_then(|a| a.bill_date.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            parent_hints
+                                .bill_date
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| parse_rfc2822_date_iso(parsed_mail.headers.date.as_deref()));
+                    let parent_account_label = parent_ann
+                        .as_ref()
+                        .and_then(|a| a.account_label.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            parent_hints
+                                .account_label
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| default_mail_label.clone());
+                    let provenance_subject = subject.as_deref().unwrap_or(&eml_filename);
+
+                    for (idx, (att_name, pdf_bytes)) in pdfs.into_iter().enumerate() {
+                        if pdf_bytes.len() as u64 > crate::pdf_parse::MAX_PDF_BYTES
+                            || !has_pdf_magic(&pdf_bytes)
+                        {
+                            skipped_count += 1;
+                            entries.push(json!({
+                                "uid": msg.uid,
+                                "kind": "pdf_attachment",
+                                "filename": att_name,
+                                "parent_source_id": eml_source_id,
+                                "status": "skipped",
+                                "error": "invalid_or_oversized_pdf",
+                            }));
+                            continue;
+                        }
+                        let pdf_filename = sanitize_mail_filename(
+                            &att_name,
+                            &format!("mail-{}-att-{}", msg.uid, idx + 1),
+                            ".pdf",
+                        );
+                        let att_dir = tmp_guard.0.join(format!("m_{}_p_{idx}", msg.uid));
+                        if let Err(err) = fs::create_dir_all(&att_dir) {
+                            failed_count += 1;
+                            entries.push(json!({
+                                "uid": msg.uid,
+                                "kind": "pdf_attachment",
+                                "filename": pdf_filename,
+                                "parent_source_id": eml_source_id,
+                                "status": "failed",
+                                "error": "temp_dir_failed",
+                                "message": err.to_string(),
+                            }));
+                            continue;
+                        }
+                        let pdf_path = att_dir.join(&pdf_filename);
+                        if let Err(err) = fs::write(&pdf_path, &pdf_bytes) {
+                            failed_count += 1;
+                            entries.push(json!({
+                                "uid": msg.uid,
+                                "kind": "pdf_attachment",
+                                "filename": pdf_filename,
+                                "parent_source_id": eml_source_id,
+                                "status": "failed",
+                                "error": "temp_write_failed",
+                                "message": err.to_string(),
+                            }));
+                            continue;
+                        }
+                        let pdf_cmd = ids::random_id("mpdf_")
+                            .unwrap_or_else(|_| format!("mpdf_{}_{idx}", msg.uid));
+                        let pdf_rep = submit_pdf(PdfRequest {
+                            vault: vault.to_path_buf(),
+                            command_id: pdf_cmd,
+                            source: pdf_path,
+                            batch_id: Some(batch_id.clone()),
+                            auth: auth.clone(),
+                            hooks: Hooks::default(),
+                        });
+                        if pdf_rep.code != EXIT_OK {
+                            failed_count += 1;
+                            entries.push(json!({
+                                "uid": msg.uid,
+                                "kind": "pdf_attachment",
+                                "filename": pdf_filename,
+                                "parent_source_id": eml_source_id,
+                                "status": "failed",
+                                "error": pdf_rep.body["reason"].as_str().unwrap_or("pdf_ingest_failed"),
+                                "detail": pdf_rep.body,
+                            }));
+                            continue;
+                        }
+                        let pdf_source_id = pdf_rep.body["source_id"].as_str().map(str::to_string);
+                        let pdf_reused = pdf_rep.body["storage_reused"].as_bool().unwrap_or(false)
+                            || pdf_rep.body["source_reused"].as_bool().unwrap_or(false)
+                            || pdf_rep.body["outcome"].as_str() == Some("AlreadyPreserved");
+                        if pdf_reused {
+                            reused_count += 1;
+                        } else {
+                            pdf_attachment_count += 1;
+                            if let Some(ref psid) = pdf_source_id {
+                                let _ = seed_pdf_attachment_metadata(
+                                    vault,
+                                    auth,
+                                    psid,
+                                    parent_vendor.as_deref(),
+                                    parent_bill_date.as_deref(),
+                                    parent_account_label.as_deref(),
+                                    provenance_subject,
+                                );
+                            }
+                        }
+                        entries.push(json!({
+                            "uid": msg.uid,
+                            "kind": "pdf_attachment",
+                            "filename": pdf_filename,
+                            "parent_source_id": eml_source_id,
+                            "source_id": pdf_source_id,
+                            "reused": pdf_reused,
+                            "status": if pdf_reused { "reused" } else { "synced" },
+                            "extraction": pdf_rep.body["extraction"],
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    drop(tmp_guard);
+
+    // Persist synced UID watermarks & account last-sync status atomically
+    let session = open_real_session(vault, auth)?;
+    let now = now_ms();
+    let summary = format!(
+        "入库 {synced_count} 封邮件、{pdf_attachment_count} 份 PDF 附件（重复 {reused_count}，跳过 {skipped_count}，失败 {failed_count}）"
+    );
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "mail_sync_record_begin"))?;
+    for (uid, message_id, source_id) in &to_record {
+        store::record_synced_uid_with_cipher(
+            &tx,
+            &plan.account.account_id,
+            &plan.mailbox,
+            uidvalidity,
+            *uid,
+            message_id.as_deref(),
+            source_id.as_deref(),
+            now,
+            &session.cipher,
+        )
+        .map_err(|err| db_fail(err, "record_synced_uid"))?;
+    }
+    store::update_mail_account_sync_status_with_cipher(
+        &tx,
+        &plan.account.account_id,
+        now,
+        &summary,
+        now,
+        &session.cipher,
+    )
+    .map_err(|err| db_fail(err, "update_mail_sync_status"))?;
+    tx.commit()
+        .map_err(|err| db_fail(err, "mail_sync_record_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+
+    Ok(MailSyncResult {
+        account_id: plan.account.account_id.clone(),
+        mailbox: plan.mailbox.clone(),
+        uidvalidity,
+        synced_count,
+        pdf_attachment_count,
+        reused_count,
+        skipped_count,
+        failed_count,
+        entries,
+    })
+}
+
+pub fn sync_mail_messages(params: MailSyncParams) -> Result<MailSyncResult, Fail> {
+    let plan = prepare_mail_sync_plan(&params)?;
+    if plan.uids.is_empty() {
+        return Ok(MailSyncResult {
+            account_id: plan.account.account_id,
+            mailbox: plan.mailbox,
+            uidvalidity: 0,
+            synced_count: 0,
+            pdf_attachment_count: 0,
+            reused_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            entries: Vec::new(),
+        });
+    }
+    let (uidvalidity, fetched) =
+        crate::mail_imap::fetch_messages(&plan.connect_cfg, &plan.mailbox, &plan.uids)
+            .map_err(map_mail_error)?;
+    ingest_fetched_mail_messages(&params.vault, &params.auth, &plan, uidvalidity, fetched)
+}
+
+fn read_mail_secret_cli(
+    file: Option<&Path>,
+    from_stdin: bool,
+) -> Result<Option<Zeroizing<String>>, Fail> {
+    let raw = if let Some(path) = file {
+        let text = Zeroizing::new(
+            fs::read_to_string(path).map_err(|err| io_fail(err, "mail_secret_file"))?,
+        );
+        let first = text.lines().next().unwrap_or("");
+        Some(Zeroizing::new(
+            first.trim_end_matches(['\r', '\n']).to_string(),
+        ))
+    } else if from_stdin {
+        let mut line = String::new();
+        let stdin = io::stdin();
+        let mut handle = stdin.lock();
+        handle
+            .read_line(&mut line)
+            .map_err(|err| io_fail(err, "mail_secret_stdin"))?;
+        Some(Zeroizing::new(
+            line.trim_end_matches(['\r', '\n']).to_string(),
+        ))
+    } else if let Ok(path) = std::env::var("SUBVAULT_MAIL_SECRET_FILE") {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let text = Zeroizing::new(
+                fs::read_to_string(trimmed).map_err(|err| io_fail(err, "mail_secret_file"))?,
+            );
+            let first = text.lines().next().unwrap_or("");
+            Some(Zeroizing::new(
+                first.trim_end_matches(['\r', '\n']).to_string(),
+            ))
+        }
+    } else if let Ok(val) = std::env::var("SUBVAULT_MAIL_SECRET") {
+        let stripped = val.trim_end_matches(['\r', '\n']).to_string();
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(stripped))
+        }
+    } else {
+        None
+    };
+
+    if let Some(secret) = raw {
+        if secret.trim().is_empty() {
+            return Err(Fail::new(EXIT_AUTH, "KeyRequired", "empty_mail_secret"));
+        }
+        Ok(Some(secret))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn list_mail_accounts_cli(vault: &Path, auth: AuthInput) -> Report {
+    match list_mail_accounts(vault, &auth) {
+        Ok((accounts, protection)) => {
+            let mut body = honesty("Listed");
+            body.insert("slice".into(), json!("M4-real"));
+            body.insert("count".into(), json!(accounts.len()));
+            body.insert(
+                "accounts".into(),
+                Value::Array(accounts.iter().map(MailAccountPublic::to_json).collect()),
+            );
+            apply_format_honesty(&mut body, 6, protection);
+            Report {
+                code: EXIT_OK,
+                body: Value::Object(body),
+            }
+        }
+        Err(fail) => note_uncommitted(fail).into_report(),
+    }
+}
+
+pub fn sync_mail_cli(req: SyncMailCliRequest) -> Report {
+    match sync_mail_cli_inner(req) {
+        Ok(report) => report,
+        Err(fail) => note_uncommitted(fail).into_report(),
+    }
+}
+
+fn sync_mail_cli_single_account(
+    vault: &Path,
+    auth: &AuthInput,
+    account_id: &str,
+    temp_secret: Option<Zeroizing<String>>,
+    mailbox: Option<String>,
+    days: Option<u32>,
+    query: Option<String>,
+    max_items: Option<usize>,
+    dry_run: bool,
+) -> Result<Value, Fail> {
+    let preview = preview_mail_account(MailPreviewParams {
+        vault: vault.to_path_buf(),
+        auth: auth.clone(),
+        account_id: account_id.to_string(),
+        temp_secret: temp_secret.clone(),
+        mailbox,
+        days,
+        search_query: query,
+        max_items,
+    })?;
+
+    let mut new_uids = Vec::new();
+    let mut already_synced_count = 0usize;
+    for item in &preview.items {
+        if item.already_synced {
+            already_synced_count += 1;
+        } else {
+            new_uids.push(item.uid);
+        }
+    }
+
+    if dry_run {
+        return Ok(json!({
+            "status": "dry_run",
+            "account_id": preview.account_id,
+            "mailbox": preview.mailbox,
+            "uidvalidity": preview.uidvalidity,
+            "total_matched": preview.total_matched,
+            "new_count": new_uids.len(),
+            "already_synced_count": already_synced_count,
+            "items": preview.items.iter().map(MailPreviewEntry::to_json).collect::<Vec<_>>(),
+        }));
+    }
+
+    if new_uids.is_empty() {
+        return Ok(json!({
+            "status": "synced",
+            "account_id": preview.account_id,
+            "mailbox": preview.mailbox,
+            "uidvalidity": preview.uidvalidity,
+            "synced_count": 0usize,
+            "pdf_attachment_count": 0usize,
+            "reused_count": 0usize,
+            "skipped_count": already_synced_count,
+            "failed_count": 0usize,
+            "entries": [],
+        }));
+    }
+
+    let synced = sync_mail_messages(MailSyncParams {
+        vault: vault.to_path_buf(),
+        auth: auth.clone(),
+        account_id: account_id.to_string(),
+        temp_secret,
+        mailbox: Some(preview.mailbox),
+        uids: new_uids,
+        extract_pdf_attachments: None,
+    })?;
+
+    Ok(json!({
+        "status": "synced",
+        "account_id": synced.account_id,
+        "mailbox": synced.mailbox,
+        "uidvalidity": synced.uidvalidity,
+        "synced_count": synced.synced_count,
+        "pdf_attachment_count": synced.pdf_attachment_count,
+        "reused_count": synced.reused_count,
+        "skipped_count": synced.skipped_count + already_synced_count,
+        "failed_count": synced.failed_count,
+        "entries": synced.entries,
+    }))
+}
+
+fn sync_mail_cli_inner(req: SyncMailCliRequest) -> Result<Report, Fail> {
+    let temp_secret = read_mail_secret_cli(req.mail_secret_file.as_deref(), req.mail_secret_stdin)?;
+    if req.all {
+        let (all_accounts, protection) = list_mail_accounts(&req.vault, &req.auth)?;
+        let enabled_accounts: Vec<MailAccountPublic> =
+            all_accounts.into_iter().filter(|a| a.enabled).collect();
+        let mut results: Vec<Value> = Vec::new();
+        let mut total_synced = 0usize;
+        let mut total_pdfs = 0usize;
+        let mut total_reused = 0usize;
+        let mut total_skipped = 0usize;
+        let mut total_failed = 0usize;
+        let mut total_matched = 0usize;
+        let mut total_new = 0usize;
+        let mut total_already_synced = 0usize;
+        let mut skipped_accounts_count = 0usize;
+        let mut failed_accounts_count = 0usize;
+
+        for acc in &enabled_accounts {
+            match sync_mail_cli_single_account(
+                &req.vault,
+                &req.auth,
+                &acc.account_id,
+                temp_secret.clone(),
+                req.mailbox.clone(),
+                req.days,
+                req.query.clone(),
+                req.max_items,
+                req.dry_run,
+            ) {
+                Ok(mut entry) => {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("label".into(), json!(acc.label));
+                    }
+                    total_synced += entry["synced_count"].as_u64().unwrap_or(0) as usize;
+                    total_pdfs += entry["pdf_attachment_count"].as_u64().unwrap_or(0) as usize;
+                    total_reused += entry["reused_count"].as_u64().unwrap_or(0) as usize;
+                    total_skipped += entry["skipped_count"].as_u64().unwrap_or(0) as usize;
+                    total_failed += entry["failed_count"].as_u64().unwrap_or(0) as usize;
+                    total_matched += entry["total_matched"].as_u64().unwrap_or(0) as usize;
+                    total_new += entry["new_count"].as_u64().unwrap_or(0) as usize;
+                    total_already_synced +=
+                        entry["already_synced_count"].as_u64().unwrap_or(0) as usize;
+                    results.push(entry);
+                }
+                Err(fail) => {
+                    let rep = fail.into_report();
+                    let reason = rep.body["reason"]
+                        .as_str()
+                        .unwrap_or("mail_sync_failed")
+                        .to_string();
+                    if reason == "mail_secret_required" || reason == "empty_mail_secret" {
+                        skipped_accounts_count += 1;
+                        results.push(json!({
+                            "status": "skipped_secret_required",
+                            "account_id": acc.account_id,
+                            "label": acc.label,
+                            "mailbox": req.mailbox.as_deref().unwrap_or(&acc.mailbox),
+                            "error": reason,
+                        }));
+                    } else {
+                        failed_accounts_count += 1;
+                        results.push(json!({
+                            "status": "failed",
+                            "account_id": acc.account_id,
+                            "label": acc.label,
+                            "mailbox": req.mailbox.as_deref().unwrap_or(&acc.mailbox),
+                            "error": reason,
+                            "detail": rep.body,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mut body = honesty(if req.dry_run { "DryRun" } else { "Synced" });
+        body.insert("slice".into(), json!("M4-real"));
+        body.insert("all".into(), json!(true));
+        body.insert("dry_run".into(), json!(req.dry_run));
+        body.insert(
+            "new_effect".into(),
+            json!(!req.dry_run && (total_synced + total_pdfs > 0)),
+        );
+        body.insert("account_count".into(), json!(enabled_accounts.len()));
+        body.insert(
+            "skipped_accounts_count".into(),
+            json!(skipped_accounts_count),
+        );
+        body.insert(
+            "failed_accounts_count".into(),
+            json!(failed_accounts_count),
+        );
+        if req.dry_run {
+            body.insert("total_matched".into(), json!(total_matched));
+            body.insert("new_count".into(), json!(total_new));
+            body.insert("already_synced_count".into(), json!(total_already_synced));
+        } else {
+            body.insert("synced_count".into(), json!(total_synced));
+            body.insert("pdf_attachment_count".into(), json!(total_pdfs));
+            body.insert("reused_count".into(), json!(total_reused));
+            body.insert("skipped_count".into(), json!(total_skipped));
+            body.insert("failed_count".into(), json!(total_failed));
+        }
+        body.insert("accounts".into(), Value::Array(results));
+        apply_format_honesty(&mut body, 6, protection);
+        let code = if failed_accounts_count > 0 {
+            EXIT_NOT_PRESERVED
+        } else {
+            EXIT_OK
+        };
+        return Ok(Report {
+            code,
+            body: Value::Object(body),
+        });
+    }
+
+    let Some(account_id) = req.account_id else {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "sync_mail_required_flags"));
+    };
+
+    let entry = sync_mail_cli_single_account(
+        &req.vault,
+        &req.auth,
+        &account_id,
+        temp_secret,
+        req.mailbox,
+        req.days,
+        req.query,
+        req.max_items,
+        req.dry_run,
+    )?;
+    let protection = open_real_session(&req.vault, &req.auth)?.protection;
+
+    if req.dry_run {
+        let mut body = honesty("DryRun");
+        body.insert("slice".into(), json!("M4-real"));
+        body.insert("dry_run".into(), json!(true));
+        body.insert("new_effect".into(), json!(false));
+        body.insert("account_id".into(), entry["account_id"].clone());
+        body.insert("mailbox".into(), entry["mailbox"].clone());
+        body.insert("uidvalidity".into(), entry["uidvalidity"].clone());
+        body.insert("total_matched".into(), entry["total_matched"].clone());
+        body.insert("new_count".into(), entry["new_count"].clone());
+        body.insert(
+            "already_synced_count".into(),
+            entry["already_synced_count"].clone(),
+        );
+        body.insert("items".into(), entry["items"].clone());
+        apply_format_honesty(&mut body, 6, protection);
+        return Ok(Report {
+            code: EXIT_OK,
+            body: Value::Object(body),
+        });
+    }
+
+    let synced_count = entry["synced_count"].as_u64().unwrap_or(0) as usize;
+    let pdf_attachment_count = entry["pdf_attachment_count"].as_u64().unwrap_or(0) as usize;
+    let mut body = honesty("Synced");
+    body.insert("slice".into(), json!("M4-real"));
+    body.insert("dry_run".into(), json!(false));
+    body.insert(
+        "new_effect".into(),
+        json!(synced_count + pdf_attachment_count > 0),
+    );
+    body.insert("account_id".into(), entry["account_id"].clone());
+    body.insert("mailbox".into(), entry["mailbox"].clone());
+    body.insert("uidvalidity".into(), entry["uidvalidity"].clone());
+    body.insert("synced_count".into(), entry["synced_count"].clone());
+    body.insert(
+        "pdf_attachment_count".into(),
+        entry["pdf_attachment_count"].clone(),
+    );
+    body.insert("reused_count".into(), entry["reused_count"].clone());
+    body.insert("skipped_count".into(), entry["skipped_count"].clone());
+    body.insert("failed_count".into(), entry["failed_count"].clone());
+    body.insert("entries".into(), entry["entries"].clone());
+    apply_format_honesty(&mut body, 6, protection);
+    Ok(Report {
+        code: EXIT_OK,
+        body: Value::Object(body),
+    })
+}
+
+// --- Format 6 Vault Preferences (2A / 4A) & First-Class Subscriptions (1B) ---
+
+pub struct SavePreferencesRequest {
+    pub vault: PathBuf,
+    pub auth: AuthInput,
+    pub base_currency: Option<String>,
+    pub fx_rates: Option<std::collections::BTreeMap<String, f64>>,
+    pub fx_reference_date: Option<String>,
+    pub insights_default_scope: Option<String>,
+    pub reset_fx_rates: bool,
+}
+
+fn validate_iso_currency_code(raw: &str) -> Result<String, Fail> {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    if trimmed.len() != 3 || !trimmed.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_currency"));
+    }
+    Ok(trimmed)
+}
+
+pub fn get_vault_preferences(
+    vault: &Path,
+    auth: &AuthInput,
+) -> Result<store::VaultPreferences, Fail> {
+    let session = open_real_session(vault, auth)?;
+    store::get_preferences_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| unseen_db(err, "get_preferences"))
+}
+
+pub fn save_vault_preferences(
+    req: SavePreferencesRequest,
+) -> Result<store::VaultPreferences, Fail> {
+    let session = open_real_session(&req.vault, &req.auth)?;
+    let mut prefs = store::get_preferences_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| unseen_db(err, "get_preferences"))?;
+
+    if req.reset_fx_rates {
+        prefs.fx_rates = store::default_fx_rates_to_cny();
+        prefs.fx_reference_date = "2026-11".to_string();
+    }
+
+    if let Some(ref cur_raw) = req.base_currency {
+        let code = validate_iso_currency_code(cur_raw)?;
+        prefs.base_currency = code;
+    }
+
+    if let Some(ref scope_raw) = req.insights_default_scope {
+        let scope = scope_raw.trim();
+        if !matches!(scope, "subscription" | "all" | "one_time" | "reimbursable") {
+            return Err(Fail::new(EXIT_USAGE, "Usage", "bad_insights_scope"));
+        }
+        prefs.insights_default_scope = scope.to_string();
+    }
+
+    if let Some(ref incoming_rates) = req.fx_rates {
+        for (k, &v) in incoming_rates {
+            let code = validate_iso_currency_code(k)?;
+            if !v.is_finite() || v <= 0.0 || v > 1_000_000.0 {
+                return Err(Fail::new(EXIT_USAGE, "Usage", "bad_fx_rate"));
+            }
+            if code == "CNY" {
+                prefs.fx_rates.insert(code, 1.0);
+            } else {
+                prefs.fx_rates.insert(code, v);
+            }
+        }
+    }
+    prefs.fx_rates.entry("CNY".to_string()).or_insert(1.0);
+
+    if let Some(ref date_raw) = req.fx_reference_date {
+        let trimmed = date_raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(|c| c.is_control()) {
+            return Err(Fail::new(EXIT_USAGE, "Usage", "bad_fx_reference_date"));
+        }
+        prefs.fx_reference_date = trimmed.to_string();
+    }
+
+    prefs.user_edited = true;
+    prefs.updated_at = now_ms();
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "save_prefs_begin"))?;
+    store::upsert_preferences_with_cipher(&tx, &prefs, &session.cipher)
+        .map_err(|err| db_fail(err, "upsert_preferences"))?;
+    tx.commit()
+        .map_err(|err| db_fail(err, "save_prefs_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok(prefs)
+}
+
+#[derive(Clone, Debug)]
+pub struct PhaseInput {
+    pub phase_id: Option<String>,
+    pub phase_kind: String,
+    pub amount_text: String,
+    pub currency: Option<String>,
+    pub cycle_count: Option<u32>,
+    pub starts_on: Option<String>,
+    pub ends_on: Option<String>,
+}
+
+pub struct SaveSubscriptionRequest {
+    pub vault: PathBuf,
+    pub auth: AuthInput,
+    pub subscription_id: Option<String>,
+    pub vendor: String,
+    pub plan_name: Option<String>,
+    pub account_label: Option<String>,
+    pub category: Option<String>,
+    pub currency: String,
+    pub cadence_unit: String,
+    pub cadence_count: i64,
+    pub auto_renew: bool,
+    pub lifecycle_status: String,
+    pub anchor_date: Option<String>,
+    pub next_billing_date_override: Option<String>,
+    pub cancel_effective_date: Option<String>,
+    pub commitment_end_date: Option<String>,
+    pub personal_share_ratio: f64,
+    pub notes: Option<String>,
+    pub phases: Option<Vec<PhaseInput>>,
+    pub link_source_ids: Vec<String>,
+    pub sync_linked_annotations: bool,
+}
+
+pub struct UpdateSubscriptionStatusRequest {
+    pub vault: PathBuf,
+    pub auth: AuthInput,
+    pub subscription_id: String,
+    pub lifecycle_status: String,
+    pub cancel_effective_date: Option<Option<String>>,
+    pub auto_renew: Option<bool>,
+}
+
+fn clean_opt_sub_date(raw: Option<String>) -> Result<Option<String>, Fail> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if crate::subscriptions::parse_iso_ymd(trimmed).is_none() {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_date"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn clean_opt_sub_text(raw: Option<String>, max_len: usize) -> Result<Option<String>, Fail> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_len || trimmed.chars().any(|c| c == '\0') {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_text_field"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn save_subscription(
+    req: SaveSubscriptionRequest,
+) -> Result<(store::SubscriptionRow, Vec<store::PricePhaseRow>), Fail> {
+    let vendor_raw = req.vendor.trim();
+    if vendor_raw.is_empty() || vendor_raw.len() > 200 || vendor_raw.chars().any(|c| c.is_control())
+    {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_vendor"));
+    }
+    let vendor = vendor_raw.to_string();
+    let plan_name = clean_opt_sub_text(req.plan_name, 200)?;
+    let account_label = clean_opt_sub_text(req.account_label, 200)?;
+    let category = clean_opt_sub_text(req.category, 100)?;
+    let notes = clean_opt_sub_text(req.notes, 2000)?;
+    let default_currency = validate_iso_currency_code(&req.currency)?;
+
+    let cadence_unit = req.cadence_unit.trim().to_ascii_lowercase();
+    if !crate::subscriptions::is_valid_cadence_unit(&cadence_unit) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_cadence_unit"));
+    }
+    if !(1..=120).contains(&req.cadence_count) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_cadence_count"));
+    }
+    let lifecycle_status = req.lifecycle_status.trim().to_ascii_lowercase();
+    if !crate::subscriptions::is_valid_lifecycle_status(&lifecycle_status) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_lifecycle_status"));
+    }
+    if !req.personal_share_ratio.is_finite()
+        || req.personal_share_ratio <= 0.0
+        || req.personal_share_ratio > 1.0
+    {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_personal_share_ratio"));
+    }
+
+    let anchor_date = clean_opt_sub_date(req.anchor_date)?;
+    let next_billing_date_override = clean_opt_sub_date(req.next_billing_date_override)?;
+    let cancel_effective_date = clean_opt_sub_date(req.cancel_effective_date)?;
+    let commitment_end_date = clean_opt_sub_date(req.commitment_end_date)?;
+
+    let session = open_real_session(&req.vault, &req.auth)?;
+    let existing = match req
+        .subscription_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => {
+            if !is_command_id(id) {
+                return Err(Fail::new(EXIT_USAGE, "Usage", "bad_subscription_id"));
+            }
+            store::get_subscription_with_cipher(&session.conn, id, &session.cipher)
+                .map_err(|err| unseen_db(err, "get_subscription"))?
+        }
+        None => None,
+    };
+
+    let sub_id = match req
+        .subscription_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => ids::random_id("sub_").map_err(|err| io_fail(err, "random"))?,
+    };
+
+    let now = now_ms();
+    let incoming_phases: Option<Vec<store::PricePhaseRow>> = match req.phases {
+        Some(inputs) => {
+            let mut out = Vec::with_capacity(inputs.len());
+            for (idx, p) in inputs.into_iter().enumerate() {
+                let kind = p.phase_kind.trim().to_ascii_lowercase();
+                if !crate::subscriptions::is_valid_phase_kind(&kind) {
+                    return Err(Fail::new(EXIT_USAGE, "Usage", "bad_phase_kind"));
+                }
+                let Some(cents) = crate::subscriptions::amount_to_cents(&p.amount_text) else {
+                    return Err(Fail::new(EXIT_USAGE, "Usage", "bad_amount"));
+                };
+                if cents < 0 {
+                    return Err(Fail::new(EXIT_USAGE, "Usage", "bad_amount"));
+                }
+                let p_cur = match p.currency.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(c) => validate_iso_currency_code(c)?,
+                    None => default_currency.clone(),
+                };
+                if let Some(d) = p.cycle_count {
+                    if !(1..=600).contains(&d) {
+                        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_duration_cycles"));
+                    }
+                }
+                let p_start = clean_opt_sub_date(p.starts_on)?;
+                let p_end = clean_opt_sub_date(p.ends_on)?;
+                let pid = match p
+                    .phase_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_command_id(s))
+                {
+                    Some(id) => id.to_string(),
+                    None => ids::random_id("sph_").map_err(|err| io_fail(err, "random"))?,
+                };
+                out.push(store::PricePhaseRow {
+                    phase_id: pid,
+                    subscription_id: sub_id.clone(),
+                    phase_order: idx as i64,
+                    phase_kind: kind,
+                    amount_text: crate::subscriptions::cents_to_text(cents),
+                    currency: p_cur,
+                    starts_on: p_start,
+                    ends_on: p_end,
+                    cycle_count: p.cycle_count,
+                    created_at: now,
+                });
+            }
+            Some(out)
+        }
+        None => None,
+    };
+
+    let sub_row = store::SubscriptionRow {
+        subscription_id: sub_id.clone(),
+        vendor: vendor.clone(),
+        plan_name: plan_name.clone(),
+        account_label: account_label.clone(),
+        category: category.clone(),
+        cadence_unit: cadence_unit.clone(),
+        cadence_count: req.cadence_count,
+        auto_renew: req.auto_renew,
+        lifecycle_status,
+        anchor_date: anchor_date
+            .or_else(|| existing.as_ref().and_then(|(s, _)| s.anchor_date.clone())),
+        next_billing_date_override,
+        cancel_effective_date,
+        commitment_end_date,
+        personal_share_ratio: req.personal_share_ratio,
+        notes,
+        user_edited: true,
+        created_at: existing.as_ref().map_or(now, |(s, _)| s.created_at),
+        updated_at: now,
+    };
+
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "save_sub_begin"))?;
+    store::upsert_subscription_with_phases_with_cipher(
+        &tx,
+        &sub_row,
+        incoming_phases.as_deref(),
+        &session.cipher,
+    )
+    .map_err(|err| db_fail(err, "upsert_subscription"))?;
+    for sid in &req.link_source_ids {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            store::set_source_subscription_link(&tx, trimmed, Some(&sub_id))
+                .map_err(|err| db_fail(err, "link_source_subscription"))?;
+        }
+    }
+    if req.sync_linked_annotations {
+        let linked_cycle =
+            crate::subscriptions::billing_cycle_from_cadence(&cadence_unit, req.cadence_count);
+        let all_anns = store::list_annotations_with_cipher(&tx, &session.cipher)
+            .map_err(|err| db_fail(err, "list_annotations_for_sub_sync"))?;
+        for mut ann in all_anns {
+            if ann.subscription_id.as_deref() == Some(sub_id.as_str()) {
+                ann.vendor = Some(vendor.clone());
+                ann.plan_name = plan_name.clone();
+                ann.account_label = account_label.clone();
+                ann.category = category.clone();
+                ann.billing_cycle = linked_cycle.to_string();
+                ann.asset_kind = "subscription".to_string();
+                ann.user_edited = true;
+                ann.updated_at = now;
+                store::upsert_annotation_with_cipher(&tx, &ann, &session.cipher)
+                    .map_err(|err| db_fail(err, "sync_linked_annotation"))?;
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|err| db_fail(err, "save_sub_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    let final_phases = incoming_phases
+        .or_else(|| existing.map(|(_, ps)| ps))
+        .unwrap_or_default();
+    Ok((sub_row, final_phases))
+}
+
+pub fn update_subscription_status(
+    req: UpdateSubscriptionStatusRequest,
+) -> Result<(store::SubscriptionRow, Vec<store::PricePhaseRow>), Fail> {
+    let sub_id = req.subscription_id.trim();
+    if sub_id.is_empty() || !is_command_id(sub_id) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_subscription_id"));
+    }
+    let status = req.lifecycle_status.trim().to_ascii_lowercase();
+    if !crate::subscriptions::is_valid_lifecycle_status(&status) {
+        return Err(Fail::new(EXIT_USAGE, "Usage", "bad_lifecycle_status"));
+    }
+    let cancel_date_update = match req.cancel_effective_date {
+        Some(inner) => Some(clean_opt_sub_date(inner)?),
+        None => None,
+    };
+
+    let session = open_real_session(&req.vault, &req.auth)?;
+    let Some((mut sub, phases)) =
+        store::get_subscription_with_cipher(&session.conn, sub_id, &session.cipher)
+            .map_err(|err| unseen_db(err, "get_subscription"))?
+    else {
+        return Err(
+            Fail::new(EXIT_REJECTED, "Rejected", "subscription_not_found")
+                .extra("new_effect", json!(false)),
+        );
+    };
+
+    sub.lifecycle_status = status.clone();
+    if let Some(opt_date) = cancel_date_update {
+        sub.cancel_effective_date = opt_date;
+    } else if status == "active" || status == "trial" {
+        sub.cancel_effective_date = None;
+    }
+    if let Some(ar) = req.auto_renew {
+        sub.auto_renew = ar;
+    } else if status == "cancelled" || status == "cancel_at_period_end" {
+        sub.auto_renew = false;
+    } else if status == "active" {
+        sub.auto_renew = true;
+    }
+    sub.user_edited = true;
+    sub.updated_at = now_ms();
+
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "sub_status_begin"))?;
+    store::upsert_subscription_with_phases_with_cipher(&tx, &sub, None, &session.cipher)
+        .map_err(|err| db_fail(err, "sub_status_upsert"))?;
+    tx.commit()
+        .map_err(|err| db_fail(err, "sub_status_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok((sub, phases))
+}
+
+/// Lazily backfills and links recurring Format 6 bill sources into first-class
+/// `subscriptions` rows, while strictly preserving `user_edited == true` records.
+pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, Fail> {
+    let session = open_real_session(vault, auth)?;
+    let sources = store::list_sources_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| unseen_db(err, "sync_sub_sources"))?;
+    let annotations = store::list_annotations_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| unseen_db(err, "sync_sub_annotations"))?;
+    let existing_subs = store::list_subscriptions_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| unseen_db(err, "sync_sub_list"))?;
+    let facts = match decide::read_facts(
+        &session.conn,
+        6,
+        None,
+        None,
+        &session.cipher,
+        session.protection,
+    ) {
+        Ok((_, body)) => body["facts"].as_array().cloned().unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    let media_by_src: std::collections::BTreeMap<&str, &str> = sources
+        .iter()
+        .map(|s| (s.source_id.as_str(), s.media_type.as_str()))
+        .collect();
+    let mut amount_by_src: std::collections::BTreeMap<String, (String, String, i64)> =
+        std::collections::BTreeMap::new();
+    let mut period_by_src: std::collections::BTreeMap<String, (Option<String>, Option<String>)> =
+        std::collections::BTreeMap::new();
+    for f in &facts {
+        let Some(sid) = f["source_id"].as_str() else {
+            continue;
+        };
+        if f["fact_type"] == "stated_amount_paid" {
+            if let Some(amt) = f["value"]["amount_text"].as_str() {
+                if let Some(cents) = crate::subscriptions::amount_to_cents(amt) {
+                    let cur = f["value"]["currency"]
+                        .as_str()
+                        .unwrap_or("USD")
+                        .trim()
+                        .to_ascii_uppercase();
+                    amount_by_src.insert(sid.to_string(), (cur, amt.to_string(), cents));
+                }
+            }
+        } else if f["fact_type"] == "stated_service_period" {
+            let ps = f["value"]["period_start"].as_str().map(str::to_string);
+            let pe = f["value"]["period_end"].as_str().map(str::to_string);
+            period_by_src.insert(sid.to_string(), (ps, pe));
+        }
+    }
+
+    let is_statement = |sid: &str| {
+        media_by_src.get(sid).is_some_and(|mt| {
+            mt.contains("csv") || mt.contains("spreadsheetml") || mt.contains("ms-excel")
+        })
+    };
+    let effective_date = |ann: &store::SourceAnnotation| -> String {
+        ann.bill_date
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                period_by_src
+                    .get(&ann.source_id)
+                    .and_then(|(ps, _)| ps.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                period_by_src
+                    .get(&ann.source_id)
+                    .and_then(|(_, pe)| pe.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("")
+            .to_string()
+    };
+
+    type SubGroupKey = (String, String, String, String, String);
+    let source_group_key = |ann: &store::SourceAnnotation| -> Option<SubGroupKey> {
+        if is_statement(&ann.source_id) {
+            return None;
+        }
+        let (cur, _, _) = amount_by_src.get(&ann.source_id)?;
+        if !crate::subscriptions::is_billing_cycle_recurring(&ann.billing_cycle) {
+            return None;
+        }
+        if ann.asset_kind != "subscription" && ann.asset_kind != "general" {
+            return None;
+        }
+        let vendor = ann.vendor.as_deref()?.trim();
+        if vendor.is_empty() {
+            return None;
+        }
+        Some((
+            cur.clone(),
+            vendor.to_lowercase(),
+            ann.plan_name
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default(),
+            ann.account_label
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default(),
+            ann.billing_cycle.clone(),
+        ))
+    };
+
+    let mut sub_by_id: std::collections::BTreeMap<
+        String,
+        (store::SubscriptionRow, Vec<store::PricePhaseRow>),
+    > = existing_subs
+        .into_iter()
+        .map(|(s, ps)| (s.subscription_id.clone(), (s, ps)))
+        .collect();
+
+    let mut linked_by_sub: std::collections::BTreeMap<String, Vec<&store::SourceAnnotation>> =
+        std::collections::BTreeMap::new();
+    for ann in &annotations {
+        if let Some(ref sid) = ann.subscription_id {
+            if sub_by_id.contains_key(sid) {
+                linked_by_sub.entry(sid.clone()).or_default().push(ann);
+            }
+        }
+    }
+
+    let sub_currency = |sub_id: &str, phases: &[store::PricePhaseRow]| -> String {
+        phases
+            .first()
+            .map(|p| p.currency.to_ascii_uppercase())
+            .or_else(|| {
+                linked_by_sub.get(sub_id).and_then(|list| {
+                    list.iter()
+                        .find_map(|a| amount_by_src.get(&a.source_id).map(|(c, _, _)| c.clone()))
+                })
+            })
+            .unwrap_or_else(|| "CNY".to_string())
+    };
+    let sub_group_key =
+        |sub: &store::SubscriptionRow, phases: &[store::PricePhaseRow]| -> SubGroupKey {
+            (
+                sub_currency(&sub.subscription_id, phases),
+                sub.vendor.trim().to_lowercase(),
+                sub.plan_name
+                    .as_deref()
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default(),
+                sub.account_label
+                    .as_deref()
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default(),
+                crate::subscriptions::billing_cycle_from_cadence(
+                    &sub.cadence_unit,
+                    sub.cadence_count,
+                )
+                .to_string(),
+            )
+        };
+
+    let mut to_unlink: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut to_delete_subs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut to_upsert_subs: std::collections::BTreeMap<
+        String,
+        (store::SubscriptionRow, Vec<store::PricePhaseRow>),
+    > = std::collections::BTreeMap::new();
+    let mut to_link: Vec<(String, String)> = Vec::new();
+    let now = now_ms();
+
+    // Pass 1: Keep non-user-edited auto-subscriptions aligned with source edits/deletions
+    let existing_ids: Vec<String> = sub_by_id.keys().cloned().collect();
+    for sub_id in existing_ids {
+        let Some((sub, phases)) = sub_by_id.get(&sub_id).cloned() else {
+            continue;
+        };
+        if sub.user_edited {
+            continue;
+        }
+        let expected_key = sub_group_key(&sub, &phases);
+        let linked = linked_by_sub.get(&sub_id).cloned().unwrap_or_default();
+        let mut surviving: Vec<&store::SourceAnnotation> = Vec::new();
+        for ann in linked {
+            if source_group_key(ann).as_ref() == Some(&expected_key) {
+                surviving.push(ann);
+            } else {
+                to_unlink.insert(ann.source_id.clone());
+            }
+        }
+        if surviving.is_empty() {
+            to_delete_subs.insert(sub_id.clone());
+            sub_by_id.remove(&sub_id);
+        } else {
+            surviving.sort_by(|a, b| {
+                effective_date(a)
+                    .cmp(&effective_date(b))
+                    .then(a.source_id.cmp(&b.source_id))
+            });
+            let latest = surviving
+                .iter()
+                .rev()
+                .find(|a| !a.is_addon_or_prorated)
+                .copied()
+                .unwrap_or_else(|| surviving[surviving.len() - 1]);
+            if let Some((latest_cur, _, latest_cents)) = amount_by_src.get(&latest.source_id) {
+                let latest_amt_text = crate::subscriptions::cents_to_text(*latest_cents);
+                let latest_date = effective_date(latest);
+                let latest_anchor = if latest_date.is_empty() {
+                    None
+                } else {
+                    Some(latest_date)
+                };
+                let cur_phase_amt = phases.first().map(|p| p.amount_text.as_str());
+                let cur_phase_cur = phases.first().map(|p| p.currency.as_str());
+                if cur_phase_amt != Some(latest_amt_text.as_str())
+                    || cur_phase_cur != Some(latest_cur.as_str())
+                    || sub.anchor_date != latest_anchor
+                    || phases.len() != 1
+                {
+                    let mut updated_sub = sub.clone();
+                    updated_sub.anchor_date = latest_anchor;
+                    updated_sub.updated_at = now;
+                    let pid = phases
+                        .first()
+                        .map(|p| p.phase_id.clone())
+                        .unwrap_or_else(|| {
+                            ids::random_id("sph_").unwrap_or_else(|_| format!("sph_{sub_id}"))
+                        });
+                    let updated_phases = vec![store::PricePhaseRow {
+                        phase_id: pid,
+                        subscription_id: sub_id.clone(),
+                        phase_order: 0,
+                        phase_kind: "regular".into(),
+                        amount_text: latest_amt_text,
+                        currency: latest_cur.clone(),
+                        starts_on: None,
+                        ends_on: None,
+                        cycle_count: None,
+                        created_at: now,
+                    }];
+                    sub_by_id.insert(sub_id.clone(), (updated_sub.clone(), updated_phases.clone()));
+                    to_upsert_subs.insert(sub_id.clone(), (updated_sub, updated_phases));
+                }
+            }
+        }
+    }
+
+    // Build lookup of surviving subscriptions by normalized key (prefer non-cancelled)
+    let mut sub_id_by_key: std::collections::BTreeMap<SubGroupKey, String> =
+        std::collections::BTreeMap::new();
+    for (sub_id, (sub, phases)) in &sub_by_id {
+        let key = sub_group_key(sub, phases);
+        let replace = match sub_id_by_key.get(&key) {
+            None => true,
+            Some(prev_id) => {
+                let prev_cancelled = sub_by_id
+                    .get(prev_id)
+                    .is_some_and(|(s, _)| s.lifecycle_status == "cancelled");
+                prev_cancelled && sub.lifecycle_status != "cancelled"
+            }
+        };
+        if replace {
+            sub_id_by_key.insert(key, sub_id.clone());
+        }
+    }
+
+    // Pass 2: Group unlinked (or freshly unlinked) eligible sources and link/create
+    let mut groups: std::collections::BTreeMap<SubGroupKey, Vec<&store::SourceAnnotation>> =
+        std::collections::BTreeMap::new();
+    for ann in &annotations {
+        let needs_link = ann
+            .subscription_id
+            .as_deref()
+            .is_none_or(|sid| !sub_by_id.contains_key(sid))
+            || to_unlink.contains(&ann.source_id);
+        if !needs_link {
+            continue;
+        }
+        if let Some(key) = source_group_key(ann) {
+            groups.entry(key).or_default().push(ann);
+        }
+    }
+
+    for (key, mut group_anns) in groups {
+        group_anns.sort_by(|a, b| {
+            effective_date(a)
+                .cmp(&effective_date(b))
+                .then(a.source_id.cmp(&b.source_id))
+        });
+        let latest = group_anns
+            .iter()
+            .rev()
+            .find(|a| !a.is_addon_or_prorated)
+            .copied()
+            .unwrap_or_else(|| group_anns[group_anns.len() - 1]);
+        let Some((cur, _, latest_cents)) = amount_by_src.get(&latest.source_id) else {
+            continue;
+        };
+        let latest_date = effective_date(latest);
+        let latest_anchor = if latest_date.is_empty() {
+            None
+        } else {
+            Some(latest_date)
+        };
+
+        if let Some(existing_id) = sub_id_by_key.get(&key).cloned() {
+            for ann in &group_anns {
+                to_unlink.remove(&ann.source_id);
+                to_link.push((ann.source_id.clone(), existing_id.clone()));
+            }
+            if let Some((sub, phases)) = sub_by_id.get(&existing_id).cloned() {
+                if !sub.user_edited {
+                    let is_newer = match (&latest_anchor, &sub.anchor_date) {
+                        (Some(new_d), Some(old_d)) => new_d >= old_d,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    let new_amt = crate::subscriptions::cents_to_text(*latest_cents);
+                    if is_newer || phases.is_empty() {
+                        let mut updated_sub = sub.clone();
+                        updated_sub.anchor_date = latest_anchor.or(sub.anchor_date);
+                        updated_sub.updated_at = now;
+                        let pid = phases
+                            .first()
+                            .map(|p| p.phase_id.clone())
+                            .unwrap_or_else(|| {
+                                ids::random_id("sph_")
+                                    .unwrap_or_else(|_| format!("sph_{existing_id}"))
+                            });
+                        let updated_phases = vec![store::PricePhaseRow {
+                            phase_id: pid,
+                            subscription_id: existing_id.clone(),
+                            phase_order: 0,
+                            phase_kind: "regular".into(),
+                            amount_text: new_amt,
+                            currency: cur.clone(),
+                            starts_on: None,
+                            ends_on: None,
+                            cycle_count: None,
+                            created_at: now,
+                        }];
+                        to_upsert_subs
+                            .insert(existing_id.clone(), (updated_sub, updated_phases));
+                    }
+                }
+            }
+        } else {
+            if !crate::subscriptions::is_billing_cycle_recurring(&latest.billing_cycle) {
+                continue;
+            }
+            let (cadence_unit, cadence_count) =
+                crate::subscriptions::cadence_from_billing_cycle(&latest.billing_cycle);
+            let new_sub_id = ids::random_id("sub_").map_err(|err| io_fail(err, "random"))?;
+            let new_phase_id = ids::random_id("sph_").map_err(|err| io_fail(err, "random"))?;
+            let sub_row = store::SubscriptionRow {
+                subscription_id: new_sub_id.clone(),
+                vendor: latest
+                    .vendor
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                plan_name: latest
+                    .plan_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                account_label: latest
+                    .account_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                category: latest
+                    .category
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                cadence_unit: cadence_unit.to_string(),
+                cadence_count,
+                auto_renew: true,
+                lifecycle_status: "active".to_string(),
+                anchor_date: latest_anchor,
+                next_billing_date_override: None,
+                cancel_effective_date: None,
+                commitment_end_date: None,
+                personal_share_ratio: 1.0,
+                notes: None,
+                user_edited: false,
+                created_at: now,
+                updated_at: now,
+            };
+            let phase_row = store::PricePhaseRow {
+                phase_id: new_phase_id,
+                subscription_id: new_sub_id.clone(),
+                phase_order: 0,
+                phase_kind: "regular".into(),
+                amount_text: crate::subscriptions::cents_to_text(*latest_cents),
+                currency: cur.clone(),
+                starts_on: None,
+                ends_on: None,
+                cycle_count: None,
+                created_at: now,
+            };
+            to_upsert_subs.insert(new_sub_id.clone(), (sub_row, vec![phase_row]));
+            for ann in &group_anns {
+                to_unlink.remove(&ann.source_id);
+                to_link.push((ann.source_id.clone(), new_sub_id.clone()));
+            }
+        }
+    }
+
+    let change_count =
+        to_unlink.len() + to_delete_subs.len() + to_upsert_subs.len() + to_link.len();
+    if change_count == 0 {
+        return Ok(0);
+    }
+
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "sync_sub_begin"))?;
+    for (sub_row, phase_rows) in to_upsert_subs.values() {
+        store::upsert_subscription_with_phases_with_cipher(
+            &tx,
+            sub_row,
+            Some(phase_rows.as_slice()),
+            &session.cipher,
+        )
+        .map_err(|err| db_fail(err, "sync_sub_upsert"))?;
+    }
+    for sid in &to_unlink {
+        store::set_source_subscription_link(&tx, sid, None)
+            .map_err(|err| db_fail(err, "sync_sub_unlink"))?;
+    }
+    for (sid, sub_id) in &to_link {
+        store::set_source_subscription_link(&tx, sid, Some(sub_id))
+            .map_err(|err| db_fail(err, "sync_sub_link"))?;
+    }
+    for sub_id in &to_delete_subs {
+        store::delete_subscription(&tx, sub_id).map_err(|err| db_fail(err, "sync_sub_delete"))?;
+    }
+    tx.commit()
+        .map_err(|err| db_fail(err, "sync_sub_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok(change_count)
+}
+
 #[cfg(test)]
 mod rename_receipts {
     use super::*;
@@ -5221,5 +9073,282 @@ mod published_sync_static {
         assert_eq!(body["published"], true);
         assert_eq!(body["output"], "/requested/vault");
         assert!(body["note"].as_str().unwrap().contains("not a failed disk"));
+    }
+}
+
+#[cfg(test)]
+mod wave2b_engine_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(label: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "subvault-w2b-eng-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn init_v6(root: &Path) -> PathBuf {
+        let vault = root.join("vault");
+        let rep = init_vault(InitRequest {
+            vault: vault.clone(),
+            format: 6,
+            protection: Some(ProtectionMode::OsDisk),
+            auth: AuthInput::default(),
+            recovery_key_out: None,
+            hooks: Hooks::default(),
+        });
+        assert_eq!(rep.code, EXIT_OK, "init failed: {}", rep.body);
+        vault
+    }
+
+    #[test]
+    fn real_text_and_fapiao_xml_extract_honestly_without_legacy_line_caps() {
+        let tmp = Tmp::new("text-xml");
+        let vault = init_v6(&tmp.0);
+
+        // Long-line (>2000 bytes) GB18030 plain text receipt (would crash legacy fragment with over_line + invalid_utf8)
+        let long_pad = "备注信息".repeat(400);
+        let txt = format!(
+            "星澜云计算 电子收据\n套餐：GPU 算力月卡（连续包月）\n账单日期：2026-03-18\n实付金额：¥199.00\n说明：{long_pad}\n"
+        );
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(&txt);
+        let txt_path = tmp.0.join("receipt_gbk.txt");
+        fs::write(&txt_path, &*gbk_bytes).unwrap();
+
+        let r_txt = submit_real_text(RealTextRequest {
+            vault: vault.clone(),
+            command_id: "cmd-txt-1".into(),
+            source: txt_path,
+            batch_id: None,
+            auth: AuthInput::default(),
+            hooks: Hooks::default(),
+        });
+        assert_eq!(
+            r_txt.code, EXIT_OK,
+            "submit_real_text failed: {}",
+            r_txt.body
+        );
+        assert_eq!(r_txt.body["extraction"], "matched");
+        assert_eq!(r_txt.body["facts"].as_array().unwrap().len(), 1);
+
+        // Normal Chinese 数电票 XML
+        let xml_path = tmp.0.join("fapiao_ok.xml");
+        fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<EInvoice>
+  <Header><EInvoiceTag>电子发票（普通发票）</EInvoiceTag></Header>
+  <EInvoiceData>
+    <SellerInformation><SellerName>星澜云计算有限公司</SellerName></SellerInformation>
+    <BuyerInformation><BuyerName>个人用户</BuyerName></BuyerInformation>
+    <BasicInformation>
+      <TotalTax-includedAmount>299.00</TotalTax-includedAmount>
+      <IssueTime>2026-03-18 14:22:00</IssueTime>
+    </BasicInformation>
+    <IssuItemInformation><ItemName>*信息技术服务*GPU 算力年卡</ItemName></IssuItemInformation>
+  </EInvoiceData>
+  <TaxSupervisionInfo><InvoiceNumber>26312000000999888777</InvoiceNumber></TaxSupervisionInfo>
+</EInvoice>"#,
+        )
+        .unwrap();
+        let r_xml = submit_fapiao_xml(RealTextRequest {
+            vault: vault.clone(),
+            command_id: "cmd-xml-1".into(),
+            source: xml_path,
+            batch_id: None,
+            auth: AuthInput::default(),
+            hooks: Hooks::default(),
+        });
+        assert_eq!(
+            r_xml.code, EXIT_OK,
+            "submit_fapiao_xml failed: {}",
+            r_xml.body
+        );
+        assert_eq!(r_xml.body["extraction"], "matched");
+        assert_eq!(r_xml.body["facts"].as_array().unwrap().len(), 1);
+
+        // Red / credit-note 数电票 XML -> must refuse adoption honestly
+        let red_path = tmp.0.join("fapiao_red.xml");
+        fs::write(
+            &red_path,
+            r#"<EInvoice>
+  <SellerInformation><SellerName>星澜云计算有限公司</SellerName></SellerInformation>
+  <BasicInformation>
+    <TotalTax-includedAmount>-299.00</TotalTax-includedAmount>
+    <IssueTime>2026-03-19</IssueTime>
+  </BasicInformation>
+  <RedConfirmNo>91000000001</RedConfirmNo>
+</EInvoice>"#,
+        )
+        .unwrap();
+        let r_red = submit_fapiao_xml(RealTextRequest {
+            vault: vault.clone(),
+            command_id: "cmd-xml-red".into(),
+            source: red_path,
+            batch_id: None,
+            auth: AuthInput::default(),
+            hooks: Hooks::default(),
+        });
+        assert_eq!(r_red.code, EXIT_OK);
+        assert_eq!(r_red.body["extraction"], "no_match");
+        assert_eq!(r_red.body["reason"], "credit_note_total");
+        assert!(r_red.body["facts"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reextract_guards_human_edits_hides_stale_candidates_and_preserves_export_integrity() {
+        let tmp = Tmp::new("reextract");
+        let vault = init_v6(&tmp.0);
+
+        let html_path = tmp.0.join("kestrel.html");
+        fs::write(
+            &html_path,
+            "<html><head><title>Kestrel Cloud Receipt</title></head><body>\
+             <h1>Receipt from Kestrel Cloud</h1>\
+             <p>Plan: Compute Pro Monthly</p>\
+             <p>Amount paid: $29.00</p>\
+             <p>Date paid: 2026-02-10</p>\
+             </body></html>",
+        )
+        .unwrap();
+        let r_html = submit_html(HtmlRequest {
+            vault: vault.clone(),
+            command_id: "cmd-html-1".into(),
+            source: html_path,
+            batch_id: None,
+            auth: AuthInput::default(),
+            hooks: Hooks::default(),
+        });
+        assert_eq!(r_html.code, EXIT_OK, "submit_html failed: {}", r_html.body);
+        let sid = r_html.body["source_id"].as_str().unwrap().to_string();
+        let fact_id = r_html.body["facts"][0]["fact_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Human edits vendor + corrects amount to 35.00
+        let ann = annotate_source(AnnotateRequest {
+            vault: vault.clone(),
+            source_id: sid.clone(),
+            vendor: Some("My Custom Kestrel Name".into()),
+            plan_name: None,
+            account_label: None,
+            billing_cycle: None,
+            category: None,
+            bill_date: None,
+            notes: Some("user note".into()),
+            asset_kind: None,
+            warranty_end: None,
+            license_key: None,
+            license_scope: None,
+            reimburse_status: None,
+            subscription_id: None,
+            is_addon_or_prorated: None,
+            auth: AuthInput::default(),
+        });
+        assert_eq!(ann.code, EXIT_OK);
+
+        let corr = correct_fact(CorrectRequest {
+            vault: vault.clone(),
+            command_id: "cmd-corr-1".into(),
+            fact_id,
+            expected_revision: "1".into(),
+            amount_text: "35.00".into(),
+            currency: Some("USD".into()),
+            actor_id: "act_776f726b62656e63685f757365723031".into(),
+            auth: AuthInput::default(),
+            hooks: Hooks::default(),
+        });
+        assert_eq!(corr.code, EXIT_OK, "correct_fact failed: {}", corr.body);
+
+        // Re-extract: MUST NOT overwrite human-corrected amount ($35.00) or human vendor!
+        let reex = reextract_source(ReextractRequest {
+            vault: vault.clone(),
+            source_id: Some(sid.clone()),
+            auth: AuthInput::default(),
+        });
+        assert_eq!(reex.code, EXIT_OK, "reextract failed: {}", reex.body);
+        assert_eq!(reex.body["facts_preserved_human"], 1);
+        assert_eq!(reex.body["facts_superseded"], 0);
+
+        let ws = read_workspace_data(&vault, &AuthInput::default(), false)
+            .unwrap_or_else(|f| panic!("read_workspace_data failed: {}", f.into_report().body));
+        let amt_fact = ws
+            .facts
+            .iter()
+            .find(|f| f["source_id"] == sid && f["fact_type"] == "stated_amount_paid")
+            .unwrap();
+        assert_eq!(amt_fact["value"]["amount_text"], "35.00");
+        let user_ann = ws.annotations.iter().find(|a| a.source_id == sid).unwrap();
+        assert_eq!(user_ann.vendor.as_deref(), Some("My Custom Kestrel Name"));
+        assert!(user_ann.user_edited);
+        // Candidates come ONLY from latest run (no duplicate doubled candidates!)
+        let src_cands: Vec<&Value> = ws
+            .candidates
+            .iter()
+            .filter(|c| c["source_id"] == sid)
+            .collect();
+        assert_eq!(src_cands.len(), 1);
+        assert!(!ws.extractions.get(&sid).unwrap().outdated_rules);
+
+        // Un-edited second source: verify export_copy + verify_package passes 100% after reextract!
+        let html2 = tmp.0.join("kumo.html");
+        fs::write(
+            &html2,
+            "<html><body><h1>KumoDesk Invoice</h1><p>Total paid: $18.00</p><p>Date: 2026-03-01</p></body></html>",
+        )
+        .unwrap();
+        let r2 = submit_html(HtmlRequest {
+            vault: vault.clone(),
+            command_id: "cmd-html-2".into(),
+            source: html2,
+            batch_id: None,
+            auth: AuthInput::default(),
+            hooks: Hooks::default(),
+        });
+        assert_eq!(r2.code, EXIT_OK);
+        let sid2 = r2.body["source_id"].as_str().unwrap().to_string();
+        let reex2 = reextract_source(ReextractRequest {
+            vault: vault.clone(),
+            source_id: Some(sid2),
+            auth: AuthInput::default(),
+        });
+        assert_eq!(reex2.code, EXIT_OK);
+
+        let out_pkg = tmp.0.join("exported-pkg");
+        let exp = export_copy(ExportRequest {
+            vault,
+            out: out_pkg.clone(),
+            allow_partial: false,
+            acknowledge_plaintext: true,
+            auth: AuthInput::default(),
+            hooks: Hooks::default(),
+        });
+        assert_eq!(
+            exp.code, EXIT_OK,
+            "export after reextract failed: {}",
+            exp.body
+        );
+        let ver = crate::verify_package::verify_package(&out_pkg);
+        assert_eq!(
+            ver.code, EXIT_OK,
+            "verify_package after reextract failed: {}",
+            ver.body
+        );
     }
 }

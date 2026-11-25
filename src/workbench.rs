@@ -230,10 +230,18 @@ impl WorkbenchServer {
         }
     }
 
-    pub fn stop(mut self) {
+    pub fn is_shutdown(&self) -> bool {
+        self.state.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub fn request_shutdown(&self) {
         self.state.shutdown.store(true, Ordering::SeqCst);
         clear_active_vault(&self.state);
         let _ = TcpStream::connect(self.addr);
+    }
+
+    pub fn stop(mut self) {
+        self.request_shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -391,6 +399,7 @@ impl HttpResponse {
             413 => "Payload Too Large",
             423 => "Locked",
             501 => "Not Implemented",
+            502 => "Bad Gateway",
             503 => "Service Unavailable",
             _ => "Internal Server Error",
         };
@@ -786,13 +795,18 @@ fn dispatch(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("POST", "/api/vault/unlock") => api_vault_unlock(req, state),
         ("POST", "/api/vault/lock") => api_vault_lock(state),
         ("POST", "/api/vault/rotate-passphrase") => api_rotate_passphrase(req, state),
-        ("GET", "/api/workspace") => api_workspace(state),
+        ("GET", "/api/workspace") => api_workspace(req, state),
+        ("GET", "/api/preferences") => api_preferences_get(state),
+        ("POST", "/api/preferences") => api_preferences_save(req, state),
+        ("POST", "/api/subscriptions/save") => api_subscription_save(req, state),
+        ("POST", "/api/subscriptions/status") => api_subscription_status(req, state),
         ("POST", "/api/import") => api_import_file(req, state),
-        ("POST", "/api/import-demo-pack") => api_import_demo_pack(state),
-        ("POST", "/api/clear-demo-pack") => api_clear_demo_pack(state),
+        ("POST", "/api/import-demo-pack") => api_import_demo_pack(req, state),
+        ("POST", "/api/clear-demo-pack") => api_clear_demo_pack(req, state),
         ("POST", "/api/manual-entry") => api_manual_entry(req, state),
         ("POST", "/api/csv/promote") => api_csv_promote(req, state),
         ("POST", "/api/sources/save") => api_source_save(req, state),
+        ("POST", "/api/sources/reextract") => api_source_reextract(req, state),
         ("POST", "/api/sources/reimburse") => api_source_reimburse(req, state),
         ("POST", "/api/sources/delete") => api_source_delete(req, state),
         ("POST", "/api/facts/undo") => api_fact_undo(req, state),
@@ -801,6 +815,12 @@ fn dispatch(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", "/api/export/zip") => api_export_zip(req, state),
         ("POST", "/api/export/package") => api_export_package(req, state),
         ("POST", "/api/verify-package") => api_verify_package(req),
+        ("GET", "/api/mail/accounts") => api_mail_accounts(state),
+        ("POST", "/api/mail/accounts/save") => api_mail_account_save(req, state),
+        ("POST", "/api/mail/accounts/delete") => api_mail_account_delete(req, state),
+        ("POST", "/api/mail/test") => api_mail_test(req, state),
+        ("POST", "/api/mail/preview") => api_mail_preview(req, state),
+        ("POST", "/api/mail/sync") => api_mail_sync(req, state),
         ("POST", "/api/shutdown") => {
             clear_active_vault(state);
             state.shutdown.store(true, Ordering::SeqCst);
@@ -815,27 +835,30 @@ fn parse_json_body(req: &HttpRequest) -> Result<Value, HttpResponse> {
         .map_err(|_| HttpResponse::error(400, "invalid_json", "请求数据格式不正确"))
 }
 
+fn get_active_vault(state: &ServerState) -> Result<Arc<ActiveVault>, HttpResponse> {
+    let guard = match state.active.lock() {
+        Ok(g) => g,
+        Err(_) => return Err(HttpResponse::error(500, "lock_poisoned", "内部状态异常")),
+    };
+    guard
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| HttpResponse::error(423, "vault_locked", "请先解锁或创建一个本地账本"))
+}
+
 fn with_active<F>(state: &ServerState, f: F) -> HttpResponse
 where
     F: FnOnce(&ActiveVault) -> HttpResponse,
 {
-    let active = {
-        let guard = match state.active.lock() {
-            Ok(g) => g,
-            Err(_) => return HttpResponse::error(500, "lock_poisoned", "内部状态异常"),
-        };
-        guard.as_ref().map(Arc::clone)
+    let active = match get_active_vault(state) {
+        Ok(a) => a,
+        Err(resp) => return resp,
     };
-    match active {
-        Some(active) => {
-            let _op_guard = active
-                .op_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            f(&active)
-        }
-        None => HttpResponse::error(423, "vault_locked", "请先解锁或创建一个本地账本"),
-    }
+    let _op_guard = active
+        .op_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&active)
 }
 
 // --- Recent Vaults & Default Path Helpers ---
@@ -1033,7 +1056,9 @@ fn api_pick_folder(req: &HttpRequest) -> HttpResponse {
     }
 }
 
-fn api_import_demo_pack(state: &ServerState) -> HttpResponse {
+fn api_import_demo_pack(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = serde_json::from_slice::<Value>(&req.body).ok();
+    let today_days = resolve_today_days(Some(req), body.as_ref());
     with_active(state, |active| {
         let tmp_guard = match PrivateTempDir::create("demo") {
             Ok(d) => d,
@@ -1042,8 +1067,6 @@ fn api_import_demo_pack(state: &ServerState) -> HttpResponse {
         let tmp_dir = tmp_guard.path().to_path_buf();
         let batch_id = ids::random_id("b_").unwrap_or_else(|_| "b_demo".into());
         let auth = active.auth();
-
-        let today_days = today_epoch_days();
         let d_shot = format_epoch_days(today_days - 1);
         let d_csv_1 = format_epoch_days(today_days - 14);
         let d_csv_2 = format_epoch_days(today_days - 9);
@@ -1323,6 +1346,8 @@ fn api_import_demo_pack(state: &ServerState) -> HttpResponse {
                 license_key: None,
                 license_scope: None,
                 reimburse_status: Some("none".into()),
+                subscription_id: None,
+                is_addon_or_prorated: None,
                 auth: auth.clone(),
             });
         }
@@ -1371,6 +1396,8 @@ fn api_import_demo_pack(state: &ServerState) -> HttpResponse {
                 license_key: Some("RCST-DEMO-8842-K9X2".into()),
                 license_scope: Some("终身买断 · 最多激活 3 台设备".into()),
                 reimburse_status: Some("none".into()),
+                subscription_id: None,
+                is_addon_or_prorated: None,
                 auth: auth.clone(),
             });
         }
@@ -1416,12 +1443,14 @@ fn api_import_demo_pack(state: &ServerState) -> HttpResponse {
                 license_key: None,
                 license_scope: None,
                 reimburse_status: Some("pending".into()),
+                subscription_id: None,
+                is_addon_or_prorated: None,
                 auth: auth.clone(),
             });
         }
 
         drop(tmp_guard);
-        match build_workspace_snapshot(active, false) {
+        match build_workspace_snapshot_for_today(active, false, today_days) {
             Ok(snap) => HttpResponse::json(200, snap),
             Err(resp) => resp,
         }
@@ -1452,9 +1481,21 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let notes = body["notes"].as_str().unwrap_or("").trim();
+    let incoming_phases = match body.get("phases") {
+        None | Some(Value::Null) => None,
+        Some(v) => match parse_phases_json(v) {
+            Ok(ps) if !ps.is_empty() => Some(ps),
+            Ok(_) => None,
+            Err(resp) => return resp,
+        },
+    };
     let asset_kind_raw = body["asset_kind"].as_str().unwrap_or("").trim();
+    let is_recurring_input = matches!(
+        billing_cycle,
+        "monthly" | "yearly" | "quarterly" | "semi_annual" | "biennial" | "weekly" | "custom"
+    ) || incoming_phases.is_some();
     let asset_kind = if asset_kind_raw.is_empty() {
-        if matches!(billing_cycle, "monthly" | "yearly" | "quarterly" | "weekly") {
+        if is_recurring_input {
             "subscription".to_string()
         } else {
             "general".to_string()
@@ -1494,10 +1535,20 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             }
         });
 
+    let effective_amount_raw = if amount_raw.is_empty() {
+        incoming_phases
+            .as_ref()
+            .and_then(|ps| ps.first())
+            .map(|p| p.amount_text.as_str())
+            .unwrap_or("")
+    } else {
+        amount_raw
+    };
+
     if vendor.is_empty() {
         return HttpResponse::error(400, "vendor_required", "请填写商家或服务名称");
     }
-    let Some(norm_amt) = crate::real_extract::normalize_amount_text(amount_raw) else {
+    let Some(norm_amt) = normalize_user_amount(effective_amount_raw) else {
         return HttpResponse::error(400, "bad_amount", "请填写有效金额，例如 29.99 或 68");
     };
     let Some(norm_cur) = crate::real_extract::normalize_currency(currency_raw) else {
@@ -1505,7 +1556,15 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     };
     if !matches!(
         billing_cycle,
-        "monthly" | "yearly" | "quarterly" | "weekly" | "one_time" | "unknown"
+        "monthly"
+            | "yearly"
+            | "quarterly"
+            | "semi_annual"
+            | "biennial"
+            | "weekly"
+            | "custom"
+            | "one_time"
+            | "unknown"
     ) {
         return HttpResponse::error(400, "bad_billing_cycle", "计费周期选项无效");
     }
@@ -1569,6 +1628,84 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
     };
 
+    let (default_unit, default_count) =
+        crate::subscriptions::cadence_from_billing_cycle(billing_cycle);
+    let sub_cadence_unit = body
+        .get("cadence_unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_unit)
+        .to_string();
+    let sub_cadence_count = match body.get("cadence_count") {
+        None | Some(Value::Null) => default_count,
+        Some(v) => match v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        {
+            Some(n) => n,
+            None => return HttpResponse::error(400, "bad_cadence_count", "计费周期数格式无效"),
+        },
+    };
+    let sub_auto_renew = body
+        .get("auto_renew")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let default_lifecycle = if incoming_phases
+        .as_ref()
+        .and_then(|ps| ps.first())
+        .is_some_and(|p| p.phase_kind.eq_ignore_ascii_case("trial"))
+    {
+        "trial"
+    } else {
+        "active"
+    };
+    let sub_lifecycle_status = body
+        .get("lifecycle_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_lifecycle)
+        .to_string();
+    let sub_next_billing = body
+        .get("next_billing_date_override")
+        .or_else(|| body.get("next_billing_date"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sub_cancel_effective = body
+        .get("cancel_effective_date")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sub_commitment_end = body
+        .get("commitment_end_date")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sub_share_ratio = match body.get("personal_share_ratio") {
+        None | Some(Value::Null) => 1.0,
+        Some(v) => match v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        {
+            Some(r) => r,
+            None => {
+                return HttpResponse::error(
+                    400,
+                    "bad_personal_share_ratio",
+                    "个人分摊比例格式无效",
+                )
+            }
+        },
+    };
+    let should_create_subscription = asset_kind == "subscription"
+        && (is_recurring_input || body.get("cadence_unit").is_some());
+    let today_days = resolve_today_days(Some(req), Some(&body));
+
     with_active(state, |active| {
         let auth = active.auth();
         let entry_id = ids::random_id("man_").unwrap_or_else(|_| "man_1".into());
@@ -1609,8 +1746,8 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             command_id: ids::random_id("mf_").unwrap_or_else(|_| "mf_1".into()),
             source_id: source_id.clone(),
             currency: Some(norm_cur.to_string()),
-            amount_text: Some(norm_amt),
-            period_start: norm_pstart,
+            amount_text: Some(norm_amt.clone()),
+            period_start: norm_pstart.clone(),
             period_end: norm_pend,
             actor_id: WORKBENCH_ACTOR_ID.into(),
             auth: auth.clone(),
@@ -1639,7 +1776,7 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             } else {
                 Some(category.to_string())
             },
-            bill_date: norm_bill_date,
+            bill_date: norm_bill_date.clone(),
             notes: if notes.is_empty() {
                 Some("用户手动直录（暂无商家原件）".into())
             } else {
@@ -1650,16 +1787,80 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             license_key,
             license_scope,
             reimburse_status,
-            auth,
+            subscription_id: None,
+            is_addon_or_prorated: None,
+            auth: auth.clone(),
         });
         if ann.code != EXIT_OK {
             return map_engine_error(&ann);
         }
 
-        match build_workspace_snapshot(active, false) {
+        let mut created_sub_id: Option<String> = None;
+        if should_create_subscription {
+            let phases_for_sub = incoming_phases.unwrap_or_else(|| {
+                vec![engine::PhaseInput {
+                    phase_id: None,
+                    phase_kind: "regular".to_string(),
+                    amount_text: norm_amt.clone(),
+                    currency: Some(norm_cur.to_string()),
+                    cycle_count: None,
+                    starts_on: None,
+                    ends_on: None,
+                }]
+            });
+            match engine::save_subscription(engine::SaveSubscriptionRequest {
+                vault: active.path.clone(),
+                auth,
+                subscription_id: None,
+                vendor: vendor.to_string(),
+                plan_name: if plan_name.is_empty() {
+                    None
+                } else {
+                    Some(plan_name.to_string())
+                },
+                account_label: if account_label.is_empty() {
+                    None
+                } else {
+                    Some(account_label.to_string())
+                },
+                category: if category.is_empty() {
+                    None
+                } else {
+                    Some(category.to_string())
+                },
+                currency: norm_cur.to_string(),
+                cadence_unit: sub_cadence_unit,
+                cadence_count: sub_cadence_count,
+                auto_renew: sub_auto_renew,
+                lifecycle_status: sub_lifecycle_status,
+                anchor_date: norm_bill_date.or(norm_pstart),
+                next_billing_date_override: sub_next_billing,
+                cancel_effective_date: sub_cancel_effective,
+                commitment_end_date: sub_commitment_end,
+                personal_share_ratio: sub_share_ratio,
+                notes: if notes.is_empty() {
+                    None
+                } else {
+                    Some(notes.to_string())
+                },
+                phases: Some(phases_for_sub),
+                link_source_ids: vec![source_id.clone()],
+                sync_linked_annotations: false,
+            }) {
+                Ok((sub_row, _)) => {
+                    created_sub_id = Some(sub_row.subscription_id);
+                }
+                Err(fail) => return map_engine_error(&fail.into_report()),
+            }
+        }
+
+        match build_workspace_snapshot_for_today(active, false, today_days) {
             Ok(mut snap) => {
                 if let Some(obj) = snap.as_object_mut() {
                     obj.insert("created_source_id".into(), json!(source_id));
+                    if let Some(sub_id) = created_sub_id {
+                        obj.insert("created_subscription_id".into(), json!(sub_id));
+                    }
                 }
                 HttpResponse::json(200, snap)
             }
@@ -2003,6 +2204,10 @@ fn api_bootstrap(state: &ServerState) -> HttpResponse {
             "recent_vaults": recent,
             "active_vault": active_info,
             "currencies": crate::real_extract::SUPPORTED_CURRENCIES,
+            "features": {
+                "reextract": true,
+                "mail_sync": true,
+            },
         }),
     )
 }
@@ -2142,8 +2347,9 @@ fn api_vault_unlock(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     );
     remember_recent_vault(&vault_path);
 
+    let today_days = resolve_today_days(Some(req), Some(&body));
     with_active(state, |active| {
-        match build_workspace_snapshot(active, true) {
+        match build_workspace_snapshot_for_today(active, true, today_days) {
             Ok(snapshot) => HttpResponse::json(200, snapshot),
             Err(resp) => resp,
         }
@@ -2208,9 +2414,408 @@ fn api_rotate_passphrase(req: &HttpRequest, state: &ServerState) -> HttpResponse
     })
 }
 
-fn api_workspace(state: &ServerState) -> HttpResponse {
+fn resolve_today_days(req: Option<&HttpRequest>, body: Option<&Value>) -> i64 {
+    if let Some(r) = req {
+        if let Some(raw) = r.query.get("today") {
+            if let Some(days) = parse_iso_days(raw.trim()) {
+                return days;
+            }
+        }
+    }
+    if let Some(b) = body {
+        if let Some(raw) = b.get("today").and_then(Value::as_str) {
+            if let Some(days) = parse_iso_days(raw.trim()) {
+                return days;
+            }
+        }
+    }
+    today_epoch_days()
+}
+
+fn parse_phases_json(val: &Value) -> Result<Vec<engine::PhaseInput>, HttpResponse> {
+    let Some(arr) = val.as_array() else {
+        return Err(HttpResponse::error(400, "bad_phases", "价格阶段列表格式无效"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let phase_kind = item["phase_kind"]
+            .as_str()
+            .unwrap_or("regular")
+            .trim()
+            .to_string();
+        let amount_text = if let Some(s) = item["amount_text"].as_str() {
+            s.trim().to_string()
+        } else if let Some(n) = item["amount_text"].as_f64() {
+            format!("{n:.2}")
+        } else {
+            return Err(HttpResponse::error(400, "bad_amount", "请填写阶段价格金额"));
+        };
+        let cycle_count = match item
+            .get("cycle_count")
+            .or_else(|| item.get("duration_cycles"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) if v.as_str().is_some_and(|s| s.trim().is_empty()) => None,
+            Some(v) => {
+                let parsed = v
+                    .as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    .and_then(|n| u32::try_from(n).ok());
+                match parsed {
+                    Some(n) => Some(n),
+                    None => {
+                        return Err(HttpResponse::error(
+                            400,
+                            "bad_duration_cycles",
+                            "阶段持续期数格式无效",
+                        ))
+                    }
+                }
+            }
+        };
+        let currency = item
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let phase_id = item
+            .get("phase_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let starts_on = item
+            .get("starts_on")
+            .or_else(|| item.get("start_date"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ends_on = item
+            .get("ends_on")
+            .or_else(|| item.get("end_date"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(engine::PhaseInput {
+            phase_id,
+            phase_kind,
+            amount_text,
+            currency,
+            cycle_count,
+            starts_on,
+            ends_on,
+        });
+    }
+    Ok(out)
+}
+
+fn api_preferences_get(state: &ServerState) -> HttpResponse {
     with_active(state, |active| {
-        match build_workspace_snapshot(active, false) {
+        match engine::get_vault_preferences(&active.path, &active.auth()) {
+            Ok(prefs) => HttpResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "preferences": prefs.to_json(),
+                }),
+            ),
+            Err(fail) => map_engine_error(&fail.into_report()),
+        }
+    })
+}
+
+fn api_preferences_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let base_currency = body
+        .get("base_currency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let fx_reference_date = body
+        .get("fx_reference_date")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let insights_default_scope = body
+        .get("insights_default_scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reset_fx_rates = body
+        .get("reset_fx_rates")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fx_rates = match body.get("fx_rates") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let mut parsed = BTreeMap::new();
+            for (k, v) in map {
+                let num = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                let Some(rate) = num else {
+                    return HttpResponse::error(400, "bad_fx_rate", "汇率必须为大于 0 的有效数字");
+                };
+                parsed.insert(k.clone(), rate);
+            }
+            Some(parsed)
+        }
+        _ => return HttpResponse::error(400, "bad_fx_rate", "汇率配置格式无效"),
+    };
+
+    let today_days = resolve_today_days(Some(req), Some(&body));
+    with_active(state, |active| {
+        if let Err(fail) = engine::save_vault_preferences(engine::SavePreferencesRequest {
+            vault: active.path.clone(),
+            auth: active.auth(),
+            base_currency,
+            fx_rates,
+            fx_reference_date,
+            insights_default_scope,
+            reset_fx_rates,
+        }) {
+            return map_engine_error(&fail.into_report());
+        }
+        match build_workspace_snapshot_for_today(active, false, today_days) {
+            Ok(snap) => HttpResponse::json(200, snap),
+            Err(resp) => resp,
+        }
+    })
+}
+
+fn api_subscription_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let subscription_id = body
+        .get("subscription_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let vendor = body["vendor"].as_str().unwrap_or("").trim().to_string();
+    if vendor.is_empty() {
+        return HttpResponse::error(400, "bad_vendor", "请填写商家或服务名称");
+    }
+    let billing_cycle_hint = body
+        .get("billing_cycle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("monthly");
+    let (default_unit, default_count) =
+        crate::subscriptions::cadence_from_billing_cycle(billing_cycle_hint);
+    let cadence_unit = body
+        .get("cadence_unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_unit)
+        .to_string();
+    let cadence_count = match body.get("cadence_count") {
+        None | Some(Value::Null) => default_count,
+        Some(v) => match v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        {
+            Some(n) => n,
+            None => return HttpResponse::error(400, "bad_cadence_count", "计费周期数格式无效"),
+        },
+    };
+    let currency = body
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CNY")
+        .to_string();
+    let auto_renew = body
+        .get("auto_renew")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let lifecycle_status = body
+        .get("lifecycle_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("active")
+        .to_string();
+    let personal_share_ratio = match body.get("personal_share_ratio") {
+        None | Some(Value::Null) => 1.0,
+        Some(v) => match v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        {
+            Some(r) => r,
+            None => {
+                return HttpResponse::error(
+                    400,
+                    "bad_personal_share_ratio",
+                    "个人分摊比例格式无效",
+                )
+            }
+        },
+    };
+    let phases = match body.get("phases") {
+        None | Some(Value::Null) => None,
+        Some(v) => match parse_phases_json(v) {
+            Ok(ps) => Some(ps),
+            Err(resp) => return resp,
+        },
+    };
+    let link_source_ids: Vec<String> = body
+        .get("link_source_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let sync_linked_annotations = body
+        .get("sync_linked_annotations")
+        .and_then(Value::as_bool)
+        .unwrap_or(subscription_id.is_some());
+    let today_days = resolve_today_days(Some(req), Some(&body));
+
+    with_active(state, |active| {
+        let saved = match engine::save_subscription(engine::SaveSubscriptionRequest {
+            vault: active.path.clone(),
+            auth: active.auth(),
+            subscription_id,
+            vendor,
+            plan_name: body
+                .get("plan_name")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            account_label: body
+                .get("account_label")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            category: body
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            currency,
+            cadence_unit,
+            cadence_count,
+            auto_renew,
+            lifecycle_status,
+            anchor_date: body
+                .get("anchor_date")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            next_billing_date_override: body
+                .get("next_billing_date_override")
+                .or_else(|| body.get("next_billing_date"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            cancel_effective_date: body
+                .get("cancel_effective_date")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            commitment_end_date: body
+                .get("commitment_end_date")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            personal_share_ratio,
+            notes: body.get("notes").and_then(Value::as_str).map(str::to_string),
+            phases,
+            link_source_ids,
+            sync_linked_annotations,
+        }) {
+            Ok((sub, _)) => sub,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        };
+
+        match build_workspace_snapshot_for_today(active, false, today_days) {
+            Ok(mut snap) => {
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("subscription_id".into(), json!(saved.subscription_id));
+                }
+                HttpResponse::json(200, snap)
+            }
+            Err(resp) => resp,
+        }
+    })
+}
+
+fn api_subscription_status(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let subscription_id = body["subscription_id"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let lifecycle_status = body["lifecycle_status"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if subscription_id.is_empty() {
+        return HttpResponse::error(400, "bad_subscription_id", "缺少订阅编号");
+    }
+    if lifecycle_status.is_empty() {
+        return HttpResponse::error(400, "bad_lifecycle_status", "缺少订阅状态");
+    }
+    let cancel_effective_date = body.get("cancel_effective_date").map(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let auto_renew = body.get("auto_renew").and_then(Value::as_bool);
+    let today_days = resolve_today_days(Some(req), Some(&body));
+
+    with_active(state, |active| {
+        let saved = match engine::update_subscription_status(
+            engine::UpdateSubscriptionStatusRequest {
+                vault: active.path.clone(),
+                auth: active.auth(),
+                subscription_id,
+                lifecycle_status,
+                cancel_effective_date,
+                auto_renew,
+            },
+        ) {
+            Ok((sub, _)) => sub,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        };
+        match build_workspace_snapshot_for_today(active, false, today_days) {
+            Ok(mut snap) => {
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("subscription_id".into(), json!(saved.subscription_id));
+                }
+                HttpResponse::json(200, snap)
+            }
+            Err(resp) => resp,
+        }
+    })
+}
+
+fn api_workspace(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let today_days = resolve_today_days(Some(req), None);
+    let verify_objects = req
+        .query
+        .get("verify")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    with_active(state, |active| {
+        match build_workspace_snapshot_for_today(active, verify_objects, today_days) {
             Ok(snapshot) => HttpResponse::json(200, snapshot),
             Err(resp) => resp,
         }
@@ -2221,7 +2826,16 @@ fn build_workspace_snapshot(
     active: &ActiveVault,
     verify_objects: bool,
 ) -> Result<Value, HttpResponse> {
+    build_workspace_snapshot_for_today(active, verify_objects, today_epoch_days())
+}
+
+fn build_workspace_snapshot_for_today(
+    active: &ActiveVault,
+    verify_objects: bool,
+    today_days: i64,
+) -> Result<Value, HttpResponse> {
     let auth = active.auth();
+    let _ = engine::sync_auto_subscriptions(&active.path, &auth);
     let raw = engine::read_workspace_data(&active.path, &auth, verify_objects)
         .map_err(|f| map_engine_error(&f.into_report()))?;
 
@@ -2235,7 +2849,16 @@ fn build_workspace_snapshot(
     let occurrences = raw.occurrences;
     let facts = raw.facts;
     let candidates = raw.candidates;
+    let extractions = raw.extractions;
     let alerts = raw.alerts;
+    let raw_subscriptions = raw.subscriptions;
+    let preferences = raw.preferences;
+    let mail_provenance = raw.mail_provenance;
+
+    let corrupted_count = sources
+        .iter()
+        .filter(|s| s["object_intact"] == json!(false))
+        .count();
 
     let mut occ_by_source: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for occ in occurrences {
@@ -2269,7 +2892,9 @@ fn build_workspace_snapshot(
     struct CurrencyAcc {
         total_cents: i64,
         monthly_equiv_cents: i64,
+        monthly_equiv_regular_cents: i64,
         yearly_equiv_cents: i64,
+        forward_12m_cents: i64,
         recurring_count: usize,
         one_time_count: usize,
         bill_count: usize,
@@ -2303,22 +2928,24 @@ fn build_workspace_snapshot(
         plan_name: Option<String>,
         asset_kind: String,
         vendor_display: String,
+        subscription_id: Option<String>,
+        is_addon_or_prorated: bool,
     }
     let mut vendor_groups: BTreeMap<(String, String), Vec<VendorBillPoint>> = BTreeMap::new();
-    // Deduplicate recurring monthly/yearly equivalents by unique subscription identity
-    // (currency, vendor, plan, account, cycle) keeping the latest chronological bill rate.
+    // Fallback recurring accumulator ONLY for unlinked recurring sources (e.g. blank vendor).
     #[allow(clippy::type_complexity)]
-    let mut latest_recurring: BTreeMap<
+    let mut latest_unlinked_recurring: BTreeMap<
         (String, String, String, String, String),
         (String, i64, i64),
     > = BTreeMap::new();
+    let mut linked_sources_by_sub: BTreeMap<String, Vec<crate::subscriptions::LinkedSourceSummary>> =
+        BTreeMap::new();
 
     let mut asset_subscription = 0usize;
     let mut asset_license = 0usize;
     let mut asset_hardware = 0usize;
     let mut asset_reimbursable = 0usize;
     let mut asset_general = 0usize;
-    let today_days = today_epoch_days();
     let mut radar_warranties: Vec<Value> = Vec::new();
 
     let mut items = Vec::new();
@@ -2382,12 +3009,13 @@ fn build_workspace_snapshot(
                 .iter()
                 .any(|c| c["value"]["reason"].as_str() == Some("conflicting_periods"));
         let has_conflict = has_amount_conflict || has_period_conflict;
-        let has_credit_or_order_warning = src_cands.iter().any(|c| {
-            matches!(
-                c["kind"].as_str(),
-                Some("credit_note_total" | "unjudged_order_total")
-            )
-        });
+        let has_credit_or_order_warning = amount_fact.is_none()
+            && src_cands.iter().any(|c| {
+                matches!(
+                    c["kind"].as_str(),
+                    Some("credit_note_total" | "unjudged_order_total")
+                )
+            });
 
         let active_amount = amount_fact.as_ref().and_then(|f| {
             let amt = f["value"]["amount_text"].as_str()?;
@@ -2408,16 +3036,19 @@ fn build_workspace_snapshot(
             .map(|a| a.billing_cycle.as_str())
             .unwrap_or("unknown")
             .to_string();
+        let sub_id_opt = ann.and_then(|a| a.subscription_id.clone());
+        let is_addon = ann.is_some_and(|a| a.is_addon_or_prorated);
         let raw_asset_kind = ann.map(|a| a.asset_kind.as_str()).unwrap_or("general");
         let is_recurring_cycle = matches!(
             cycle.as_str(),
-            "monthly" | "yearly" | "quarterly" | "weekly"
+            "monthly" | "yearly" | "quarterly" | "semi_annual" | "biennial" | "weekly" | "custom"
         );
-        let effective_asset_kind = if raw_asset_kind == "general" && is_recurring_cycle {
-            "subscription"
-        } else {
-            raw_asset_kind
-        };
+        let effective_asset_kind =
+            if raw_asset_kind == "general" && (is_recurring_cycle || sub_id_opt.is_some()) {
+                "subscription"
+            } else {
+                raw_asset_kind
+            };
         let reimburse_status = ann.map(|a| a.reimburse_status.as_str()).unwrap_or("none");
 
         match effective_asset_kind {
@@ -2464,6 +3095,42 @@ fn build_workspace_snapshot(
             }
         }
 
+        if let Some(ref sid_link) = sub_id_opt {
+            let (amt_cents, amt_text_opt, cur_opt) = match &active_amount {
+                Some((cur, txt)) => (amount_to_cents(txt), Some(txt.clone()), Some(cur.clone())),
+                None => (None, None, None),
+            };
+            let date_key_link = ann
+                .and_then(|a| a.bill_date.as_deref())
+                .or_else(|| {
+                    period_fact
+                        .as_ref()
+                        .and_then(|p| p["value"]["period_start"].as_str())
+                })
+                .unwrap_or("")
+                .to_string();
+            linked_sources_by_sub
+                .entry(sid_link.clone())
+                .or_default()
+                .push(crate::subscriptions::LinkedSourceSummary {
+                    source_id: source_id.clone(),
+                    date_key: date_key_link,
+                    recorded_at: latest_recorded_at,
+                    period_start: period_fact
+                        .as_ref()
+                        .and_then(|p| p["value"]["period_start"].as_str())
+                        .map(str::to_string),
+                    period_end: period_fact
+                        .as_ref()
+                        .and_then(|p| p["value"]["period_end"].as_str())
+                        .map(str::to_string),
+                    cents: amt_cents,
+                    amount_text: amt_text_opt,
+                    currency: cur_opt,
+                    is_addon_or_prorated: is_addon,
+                });
+        }
+
         if let Some((ref cur, ref amt_text)) = active_amount {
             if let Some(cents) = amount_to_cents(amt_text) {
                 let acc = by_currency.entry(cur.clone()).or_default();
@@ -2479,30 +3146,33 @@ fn build_workspace_snapshot(
                     .unwrap_or("")
                     .to_string();
                 match cycle.as_str() {
-                    "monthly" | "yearly" | "quarterly" | "weekly" => {
-                        let v_key = ann
-                            .and_then(|a| a.vendor.as_deref())
-                            .map(|s| s.trim().to_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| source_id.clone());
-                        let p_key = ann
-                            .and_then(|a| a.plan_name.as_deref())
-                            .map(|s| s.trim().to_lowercase())
-                            .unwrap_or_default();
-                        let a_key = ann
-                            .and_then(|a| a.account_label.as_deref())
-                            .map(|s| s.trim().to_lowercase())
-                            .unwrap_or_default();
-                        let rec_key = (cur.clone(), v_key, p_key, a_key, cycle.clone());
-                        let should_replace = match latest_recurring.get(&rec_key) {
-                            None => true,
-                            Some((prev_date, prev_rec_at, _)) => {
-                                (&date_key_for_rec, latest_recorded_at) >= (prev_date, *prev_rec_at)
+                    "monthly" | "yearly" | "quarterly" | "semi_annual" | "biennial" | "weekly" => {
+                        if sub_id_opt.is_none() && !is_addon {
+                            let v_key = ann
+                                .and_then(|a| a.vendor.as_deref())
+                                .map(|s| s.trim().to_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| source_id.clone());
+                            let p_key = ann
+                                .and_then(|a| a.plan_name.as_deref())
+                                .map(|s| s.trim().to_lowercase())
+                                .unwrap_or_default();
+                            let a_key = ann
+                                .and_then(|a| a.account_label.as_deref())
+                                .map(|s| s.trim().to_lowercase())
+                                .unwrap_or_default();
+                            let rec_key = (cur.clone(), v_key, p_key, a_key, cycle.clone());
+                            let should_replace = match latest_unlinked_recurring.get(&rec_key) {
+                                None => true,
+                                Some((prev_date, prev_rec_at, _)) => {
+                                    (&date_key_for_rec, latest_recorded_at)
+                                        >= (prev_date, *prev_rec_at)
+                                }
+                            };
+                            if should_replace {
+                                latest_unlinked_recurring
+                                    .insert(rec_key, (date_key_for_rec, latest_recorded_at, cents));
                             }
-                        };
-                        if should_replace {
-                            latest_recurring
-                                .insert(rec_key, (date_key_for_rec, latest_recorded_at, cents));
                         }
                     }
                     "one_time" => {
@@ -2605,6 +3275,8 @@ fn build_workspace_snapshot(
                             plan_name: ann.and_then(|a| a.plan_name.clone()),
                             asset_kind: effective_asset_kind.to_string(),
                             vendor_display: v_name.to_string(),
+                            subscription_id: sub_id_opt.clone(),
+                            is_addon_or_prorated: is_addon,
                         });
                 }
             }
@@ -2624,6 +3296,8 @@ fn build_workspace_snapshot(
                 "license_key": a.license_key,
                 "license_scope": a.license_scope,
                 "reimburse_status": a.reimburse_status,
+                "subscription_id": a.subscription_id,
+                "is_addon_or_prorated": a.is_addon_or_prorated,
                 "user_edited": a.user_edited,
                 "updated_at": a.updated_at,
             }),
@@ -2640,6 +3314,8 @@ fn build_workspace_snapshot(
                 "license_key": Value::Null,
                 "license_scope": Value::Null,
                 "reimburse_status": "none",
+                "subscription_id": Value::Null,
+                "is_addon_or_prorated": false,
                 "user_edited": false,
                 "updated_at": 0,
             }),
@@ -2649,6 +3325,37 @@ fn build_workspace_snapshot(
         if is_demo {
             demo_count += 1;
         }
+
+        let ext_info = extractions.get(&source_id);
+        let extraction_status = ext_info
+            .and_then(|e| e.detail["extraction"].as_str())
+            .map(str::to_string);
+        let extraction_reason = ext_info
+            .and_then(|e| e.detail["reason"].as_str())
+            .map(str::to_string);
+        let outdated_rules = ext_info.is_some_and(|e| e.outdated_rules);
+        let extraction_meta = ext_info.map(|e| {
+            let mut m = e.detail.as_object().cloned().unwrap_or_default();
+            m.entry("rules_version".to_string())
+                .or_insert_with(|| json!(e.rules_version));
+            m.insert("extractor".into(), json!(e.extractor));
+            m.insert("run_status".into(), json!(e.run_status));
+            Value::Object(m)
+        });
+
+        let csv_prov = parse_csv_provenance(ann.and_then(|a| a.notes.as_deref()));
+        let parent_source_id = csv_prov.as_ref().map(|(pid, _)| pid.clone());
+        let parent_row_number = csv_prov.as_ref().map(|(_, rn)| *rn);
+        let csv_provenance = csv_prov.as_ref().map(|(pid, rn)| {
+            json!({
+                "parent_source_id": pid,
+                "row_number": rn,
+            })
+        });
+        let (mail_account_id, mail_account_label) = match mail_provenance.get(&source_id) {
+            Some((aid, lbl)) => (Some(aid.clone()), lbl.clone()),
+            None => (None, None),
+        };
 
         items.push(json!({
             "source_id": source_id,
@@ -2664,13 +3371,26 @@ fn build_workspace_snapshot(
             "duplicate_hits": duplicate_hits,
             "occurrences": src_occs,
             "annotation": annotation_json,
+            "subscription_id": sub_id_opt,
+            "is_addon_or_prorated": is_addon,
+            "mail_account_id": mail_account_id,
+            "mail_account_label": mail_account_label,
             "amount_fact": amount_fact,
             "period_fact": period_fact,
             "candidates": src_cands,
             "csv_row_count": csv_rows.len(),
+            "extraction_status": extraction_status,
+            "extraction_reason": extraction_reason,
+            "extraction_meta": extraction_meta,
+            "outdated_rules": outdated_rules,
+            "parent_source_id": parent_source_id,
+            "parent_row_number": parent_row_number,
+            "csv_provenance": csv_provenance,
             "status_flags": {
                 "has_duplicate": duplicate_hits > 0,
                 "has_conflict": has_conflict,
+                "has_amount_conflict": has_amount_conflict,
+                "has_period_conflict": has_period_conflict,
                 "needs_manual_entry": needs_manual_entry,
                 "is_csv_statement": is_csv_statement,
                 "is_credit_or_order_warning": has_credit_or_order_warning,
@@ -2678,7 +3398,44 @@ fn build_workspace_snapshot(
         }));
     }
 
-    // Aggregate vendor portfolios + detect recurring price drift across chronological bills
+    // Evaluate first-class subscriptions & phased pricing
+    let mut evaluated_subs: Vec<crate::subscriptions::EvaluatedSubscription> = raw_subscriptions
+        .into_iter()
+        .map(|(sub, phases)| {
+            let linked = linked_sources_by_sub
+                .get(&sub.subscription_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            crate::subscriptions::evaluate_subscription(sub, &phases, linked, today_days)
+        })
+        .collect();
+    evaluated_subs.sort_by(|a, b| {
+        let rank = |st: &str| match st {
+            "trial" => 0u8,
+            "active" => 1,
+            "cancel_at_period_end" => 2,
+            "paused" => 3,
+            _ => 4,
+        };
+        rank(&a.sub.lifecycle_status)
+            .cmp(&rank(&b.sub.lifecycle_status))
+            .then_with(|| match (&a.next_billing_date, &b.next_billing_date) {
+                (Some(da), Some(db)) => da.cmp(db),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.sub.vendor.to_lowercase().cmp(&b.sub.vendor.to_lowercase()))
+    });
+    let eval_by_sub_id: BTreeMap<String, &crate::subscriptions::EvaluatedSubscription> =
+        evaluated_subs
+            .iter()
+            .map(|ev| (ev.sub.subscription_id.clone(), ev))
+            .collect();
+    let (radar_trials, radar_stepups, radar_renewals) =
+        crate::subscriptions::build_proactive_radar(&evaluated_subs, today_days);
+
+    // Aggregate vendor portfolios + detect phase-aware recurring price drift across chronological bills
     let mut drift_by_source: BTreeMap<String, Value> = BTreeMap::new();
     let mut radar_hikes: Vec<Value> = Vec::new();
     let mut vendor_portfolio_raw: Vec<(String, i64, Value)> = Vec::new();
@@ -2709,29 +3466,42 @@ fn build_workspace_snapshot(
             .into_iter()
             .collect();
 
-        // Detect price drift per unique (billing_cycle, account_label, plan_name) sub-track
-        // so separate accounts or tiers under the same vendor never trigger false hikes.
+        // Detect price drift per subscription_id (or fallback (billing_cycle, account_label, plan_name)),
+        // skipping addon/prorated one-off charges and planned multi-phase promo/trial transitions.
         let mut subtracks: BTreeMap<(String, String, String), Vec<&VendorBillPoint>> =
             BTreeMap::new();
         for p in &pts {
-            if matches!(
-                p.billing_cycle.as_str(),
-                "monthly" | "yearly" | "quarterly" | "weekly"
-            ) {
-                let acc_k = p
-                    .account_label
-                    .as_deref()
-                    .map(|s| s.trim().to_lowercase())
-                    .unwrap_or_default();
-                let plan_k = p
-                    .plan_name
-                    .as_deref()
-                    .map(|s| s.trim().to_lowercase())
-                    .unwrap_or_default();
-                subtracks
-                    .entry((p.billing_cycle.clone(), acc_k, plan_k))
-                    .or_default()
-                    .push(p);
+            if p.is_addon_or_prorated {
+                continue;
+            }
+            if p.subscription_id.is_some()
+                || matches!(
+                    p.billing_cycle.as_str(),
+                    "monthly"
+                        | "yearly"
+                        | "quarterly"
+                        | "semi_annual"
+                        | "biennial"
+                        | "weekly"
+                        | "custom"
+                )
+            {
+                let key = if let Some(ref sid) = p.subscription_id {
+                    ("sub".to_string(), sid.clone(), String::new())
+                } else {
+                    let acc_k = p
+                        .account_label
+                        .as_deref()
+                        .map(|s| s.trim().to_lowercase())
+                        .unwrap_or_default();
+                    let plan_k = p
+                        .plan_name
+                        .as_deref()
+                        .map(|s| s.trim().to_lowercase())
+                        .unwrap_or_default();
+                    (p.billing_cycle.clone(), acc_k, plan_k)
+                };
+                subtracks.entry(key).or_default().push(p);
             }
         }
         let mut price_drift = Value::Null;
@@ -2741,22 +3511,41 @@ fn build_workspace_snapshot(
                 continue;
             }
             let curr = track[track.len() - 1];
-            let Some(prev) = track[..track.len() - 1].iter().rev().find(|p| p.cents > 0) else {
-                continue;
-            };
+            let prev = track[track.len() - 2];
             if curr.cents == prev.cents {
                 continue;
             }
+            let linked_eval = curr
+                .subscription_id
+                .as_deref()
+                .and_then(|sid| eval_by_sub_id.get(sid).copied());
+            let is_planned_stepup = curr.cents > prev.cents
+                && linked_eval.is_some_and(|ev| {
+                    ev.phases.len() >= 2
+                        && ev.expected_amount_on(&curr.date, &cur) == Some(curr.cents)
+                });
+            if is_planned_stepup {
+                continue;
+            }
+
             let diff = curr.cents - prev.cents;
             let direction = if diff > 0 { "up" } else { "down" };
-            let pct_abs = ((diff.abs() * 100) + (prev.cents / 2)) / prev.cents;
-            let pct_signed = if diff > 0 { pct_abs } else { -pct_abs };
+            let (pct_signed, pct_label, is_trial_conversion) = if prev.cents == 0 && curr.cents > 0 {
+                (100i64, None, true)
+            } else if prev.cents > 0 {
+                let pct_abs = ((diff.abs() * 100) + (prev.cents / 2)) / prev.cents;
+                let signed = if diff > 0 { pct_abs } else { -pct_abs };
+                (signed, Some(pct_abs), false)
+            } else {
+                continue;
+            };
             let drift_obj = json!({
                 "direction": direction,
                 "prev_text": prev.amount_text,
                 "curr_text": curr.amount_text,
                 "diff_text": cents_to_text(diff),
                 "pct_change": pct_signed,
+                "trial_conversion": is_trial_conversion,
                 "currency": cur,
                 "prev_date": prev.date,
                 "curr_date": curr.date,
@@ -2770,14 +3559,24 @@ fn build_workspace_snapshot(
                     .filter(|s| !s.is_empty())
                     .map(|a| format!("（{a}）"))
                     .unwrap_or_default();
+                let label = if is_trial_conversion {
+                    format!("{vendor_name}{acc_suffix} 免费试用已转为正式扣费")
+                } else {
+                    format!(
+                        "{vendor_name}{acc_suffix} 涨价 +{}%",
+                        pct_label.unwrap_or(0)
+                    )
+                };
                 radar_hikes.push(json!({
                     "kind": "price_hike",
                     "severity": "amber",
                     "vendor": vendor_name,
                     "currency": cur,
                     "pct_change": pct_signed,
+                    "trial_conversion": is_trial_conversion,
                     "source_id": curr.source_id,
-                    "label": format!("{vendor_name}{acc_suffix} 涨价 +{pct_abs}%"),
+                    "subscription_id": curr.subscription_id,
+                    "label": label,
                     "detail": format!("{} {} → {} {}", cur, prev.amount_text, cur, curr.amount_text),
                 }));
             }
@@ -2879,6 +3678,18 @@ fn build_workspace_snapshot(
         .collect();
 
     let mut asset_radar: Vec<Value> = Vec::new();
+    if corrupted_count > 0 {
+        asset_radar.push(json!({
+            "kind": "integrity_error",
+            "severity": "danger",
+            "corrupted_count": corrupted_count,
+            "label": format!("发现 {corrupted_count} 份账单原件缺失或损坏"),
+            "detail": "请检查磁盘或从离线备份恢复",
+        }));
+    }
+    asset_radar.extend(radar_trials);
+    asset_radar.extend(radar_stepups);
+    asset_radar.extend(radar_renewals);
     asset_radar.extend(radar_hikes);
     asset_radar.extend(radar_warranties);
     asset_radar.extend(radar_reimburse);
@@ -2891,29 +3702,40 @@ fn build_workspace_snapshot(
             .cmp(&a["latest_recorded_at"].as_i64().unwrap_or(0))
     });
 
-    // Fold deduplicated recurring subscriptions into per-currency monthly/yearly equivalents
-    for ((cur, _, _, _, cycle), (_, _, cents)) in latest_recurring {
+    // Fold evaluated first-class recurring subscriptions into per-currency summary
+    for ev in &evaluated_subs {
+        if !ev.is_counted_in_recurring() {
+            continue;
+        }
+        let Some(cur) = ev
+            .upcoming_currency
+            .as_deref()
+            .or_else(|| ev.phases.first().map(|p| p.currency.as_str()))
+        else {
+            continue;
+        };
+        let acc = by_currency.entry(cur.to_string()).or_default();
+        acc.recurring_count += 1;
+        acc.monthly_equiv_cents += ev.monthly_equiv_current_cents;
+        acc.monthly_equiv_regular_cents += ev.monthly_equiv_regular_cents;
+        acc.yearly_equiv_cents += ev.forward_12m_cents;
+        acc.forward_12m_cents += ev.forward_12m_cents;
+    }
+
+    // Fold any unlinked recurring sources (e.g. blank vendor) as fallback
+    for ((cur, _, _, _, cycle), (_, _, cents)) in latest_unlinked_recurring {
+        if !crate::subscriptions::is_billing_cycle_recurring(&cycle) {
+            continue;
+        }
         let acc = by_currency.entry(cur).or_default();
         acc.recurring_count += 1;
-        match cycle.as_str() {
-            "monthly" => {
-                acc.monthly_equiv_cents += cents;
-                acc.yearly_equiv_cents += cents * 12;
-            }
-            "yearly" => {
-                acc.monthly_equiv_cents += (cents + 6) / 12;
-                acc.yearly_equiv_cents += cents;
-            }
-            "quarterly" => {
-                acc.monthly_equiv_cents += (cents + 1) / 3;
-                acc.yearly_equiv_cents += cents * 4;
-            }
-            "weekly" => {
-                acc.monthly_equiv_cents += (cents * 52 + 6) / 12;
-                acc.yearly_equiv_cents += cents * 52;
-            }
-            _ => {}
-        }
+        let (unit, count) = crate::subscriptions::cadence_from_billing_cycle(&cycle);
+        let m = crate::subscriptions::monthly_equiv_cents_for_cadence(cents, unit, count);
+        let y = crate::subscriptions::yearly_equiv_cents_for_cadence(cents, unit, count);
+        acc.monthly_equiv_cents += m;
+        acc.monthly_equiv_regular_cents += m;
+        acc.yearly_equiv_cents += y;
+        acc.forward_12m_cents += y;
     }
 
     let summary_by_currency: Vec<Value> = by_currency
@@ -2923,12 +3745,19 @@ fn build_workspace_snapshot(
                 "currency": cur,
                 "total_recorded": cents_to_text(acc.total_cents),
                 "monthly_equiv_recurring": cents_to_text(acc.monthly_equiv_cents),
+                "monthly_equiv_regular": cents_to_text(acc.monthly_equiv_regular_cents),
                 "yearly_equiv_recurring": cents_to_text(acc.yearly_equiv_cents),
+                "forward_12m_recurring": cents_to_text(acc.forward_12m_cents),
                 "recurring_count": acc.recurring_count,
                 "one_time_count": acc.one_time_count,
                 "bill_count": acc.bill_count,
             })
         })
+        .collect();
+
+    let subscriptions_json: Vec<Value> = evaluated_subs
+        .iter()
+        .map(crate::subscriptions::EvaluatedSubscription::to_json)
         .collect();
 
     let categories_json: serde_json::Map<String, Value> = cat_by_currency
@@ -3005,6 +3834,8 @@ fn build_workspace_snapshot(
 
     Ok(json!({
         "ok": true,
+        "today": format_epoch_days(today_days),
+        "preferences": preferences.to_json(),
         "vault": {
             "path": active.path.display().to_string(),
             "name": active.path.file_name().and_then(|n| n.to_str()).unwrap_or("我的账本"),
@@ -3013,6 +3844,7 @@ fn build_workspace_snapshot(
             "protection": active.protection.map(ProtectionMode::as_meta),
             "encrypted": active.protection == Some(ProtectionMode::Passphrase),
             "source_count": sources.len(),
+            "corrupted_count": corrupted_count,
             "duplicate_count": duplicate_count,
             "conflict_count": conflict_count,
             "needs_entry_count": needs_entry_count,
@@ -3020,6 +3852,7 @@ fn build_workspace_snapshot(
             "demo_count": demo_count,
             "alerts": alerts,
         },
+        "subscriptions": subscriptions_json,
         "summary_by_currency": summary_by_currency,
         "asset_counts": {
             "subscription": asset_subscription,
@@ -3039,6 +3872,164 @@ fn build_workspace_snapshot(
         "accounts": account_set.into_iter().collect::<Vec<_>>(),
         "categories": category_set.into_iter().collect::<Vec<_>>(),
         "items": items,
+    }))
+}
+
+const MAX_ZIP_IMPORT_ENTRIES: usize = 50;
+
+fn import_single_bytes(
+    active: &ActiveVault,
+    filename: &str,
+    bytes: &[u8],
+    batch_id: Option<String>,
+) -> Result<Value, HttpResponse> {
+    if bytes.is_empty() {
+        return Err(HttpResponse::error(400, "empty_file", "空文件无法导入"));
+    }
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(HttpResponse::error(
+            413,
+            "file_too_large",
+            "单个文件不能超过 8 MiB",
+        ));
+    }
+
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".xls") || engine::csv_ingest::xlsx::has_ole2_signature(bytes) {
+        return Err(HttpResponse::error(
+            400,
+            "encrypted_or_legacy_xls",
+            "这是旧版 .xls 或带密码保护的 Excel 文件，请先用 Excel/WPS 另存为无密码的 .xlsx 或 .csv 后再导入",
+        ));
+    }
+
+    let is_xlsx_ext = lower.ends_with(".xlsx");
+    let is_xlsx_zip = !is_xlsx_ext
+        && engine::csv_ingest::xlsx::has_zip_signature(bytes)
+        && engine::csv_ingest::xlsx::inspect_zip(bytes).kind
+            == engine::csv_ingest::xlsx::ZipKind::XlsxWorkbook;
+
+    let tmp_guard = PrivateTempDir::create("wb").map_err(|err| {
+        HttpResponse::error(500, "temp_failed", &format!("临时目录创建失败：{err}"))
+    })?;
+    let temp_file = tmp_guard.path().join(filename);
+    if let Err(err) = fs::write(&temp_file, bytes) {
+        return Err(HttpResponse::error(
+            500,
+            "temp_write_failed",
+            &format!("写入失败：{err}"),
+        ));
+    }
+
+    let cmd_id = ids::random_id("wb_").unwrap_or_else(|_| "wb_import".into());
+    let auth = active.auth();
+
+    let report = if is_xlsx_ext || is_xlsx_zip {
+        engine::submit_xlsx(engine::CsvRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            source: temp_file.clone(),
+            batch_id,
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    } else if lower.ends_with(".pdf") || engine::has_pdf_magic(bytes) {
+        engine::submit_pdf(engine::PdfRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            source: temp_file.clone(),
+            batch_id,
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    } else if lower.ends_with(".eml")
+        || lower.ends_with(".mhtml")
+        || lower.ends_with(".mht")
+        || crate::mime::looks_like_eml_or_mhtml(bytes).is_some()
+    {
+        engine::submit_email(engine::HtmlRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            source: temp_file.clone(),
+            batch_id,
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        engine::submit_html(engine::HtmlRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            source: temp_file.clone(),
+            batch_id,
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    } else if lower.ends_with(".csv") {
+        engine::submit_csv(engine::CsvRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            source: temp_file.clone(),
+            batch_id,
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    } else if lower.ends_with(".xml") {
+        engine::submit_fapiao_xml(engine::RealTextRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            source: temp_file.clone(),
+            batch_id,
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    } else if lower.ends_with(".txt") {
+        engine::submit_real_text(engine::RealTextRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            source: temp_file.clone(),
+            batch_id,
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    } else {
+        let media_type = guess_media_type(&lower, bytes);
+        engine::import_file(engine::ImportRequest {
+            vault: active.path.clone(),
+            command_id: cmd_id,
+            batch_id,
+            media_type: media_type.to_string(),
+            source: temp_file.clone(),
+            display_name: Some(filename.to_string()),
+            auth: auth.clone(),
+            hooks: Hooks::default(),
+        })
+    };
+
+    drop(tmp_guard);
+
+    if report.code != EXIT_OK {
+        return Err(map_engine_error(&report));
+    }
+
+    let reused = report.body["storage_reused"].as_bool().unwrap_or(false)
+        || report.body["source_reused"].as_bool().unwrap_or(false)
+        || report.body["outcome"].as_str() == Some("AlreadyPreserved");
+    let source_id = report.body["source_id"].as_str().map(str::to_string);
+    let outdated_rules = if reused {
+        source_id
+            .as_deref()
+            .is_some_and(|sid| engine::is_source_rules_outdated(&active.path, sid, &auth))
+    } else {
+        false
+    };
+
+    Ok(json!({
+        "ok": true,
+        "filename": filename,
+        "source_id": source_id,
+        "reused": reused,
+        "outdated_rules": outdated_rules,
+        "result": report.body,
     }))
 }
 
@@ -3066,94 +4057,145 @@ fn api_import_file(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         .map(str::to_string);
 
     with_active(state, |active| {
-        let tmp_guard = match PrivateTempDir::create("wb") {
-            Ok(d) => d,
-            Err(err) => {
-                return HttpResponse::error(
-                    500,
-                    "temp_failed",
-                    &format!("临时目录创建失败：{err}"),
-                );
-            }
-        };
-        let temp_file = tmp_guard.path().join(&filename);
-        if let Err(err) = fs::write(&temp_file, &bytes) {
-            return HttpResponse::error(500, "temp_write_failed", &format!("写入失败：{err}"));
-        }
-
-        let cmd_id = ids::random_id("wb_").unwrap_or_else(|_| "wb_import".into());
-        let auth = active.auth();
         let lower = filename.to_ascii_lowercase();
+        let looks_zip = lower.ends_with(".zip")
+            || (!lower.ends_with(".xlsx") && engine::csv_ingest::xlsx::has_zip_signature(&bytes));
+        if looks_zip {
+            let insp = engine::csv_ingest::xlsx::inspect_zip(&bytes);
+            match insp.kind {
+                engine::csv_ingest::xlsx::ZipKind::XlsxWorkbook => {
+                    return match import_single_bytes(active, &filename, &bytes, batch_id) {
+                        Ok(val) => HttpResponse::json(200, val),
+                        Err(resp) => resp,
+                    };
+                }
+                engine::csv_ingest::xlsx::ZipKind::EncryptedArchive => {
+                    return HttpResponse::error(
+                        400,
+                        "encrypted_zip",
+                        "这是加密压缩包（如支付宝/微信导出的带密码 .zip），请先输入密码解压出其中的 .csv 或 .xlsx 文件，再直接拖入 SubVault",
+                    );
+                }
+                engine::csv_ingest::xlsx::ZipKind::InvalidZip => {
+                    return HttpResponse::error(
+                        400,
+                        "invalid_zip",
+                        "该 ZIP 压缩包损坏或格式不支持，请先在系统里解压后再导入",
+                    );
+                }
+                engine::csv_ingest::xlsx::ZipKind::NotAZip => {}
+                engine::csv_ingest::xlsx::ZipKind::Archive => {
+                    if insp.safe_bill_entries.is_empty() {
+                        return HttpResponse::error(
+                            400,
+                            "zip_no_supported_files",
+                            "该压缩包内未找到可识别的账单文件（支持 PDF / HTML / EML / MHTML / CSV / XLSX / XML / TXT / 图片）",
+                        );
+                    }
+                    let mut remaining_budget = engine::csv_ingest::xlsx::MAX_TOTAL_DECOMPRESSED;
+                    let mut entry_results = Vec::new();
+                    let mut imported_count = 0usize;
+                    let mut reused_count = 0usize;
+                    let mut failed_count = 0usize;
+                    let mut first_result: Option<Value> = None;
+                    let mut first_source_id: Option<String> = None;
+                    let mut any_outdated = false;
+                    let skipped_overflow = insp
+                        .safe_bill_entries
+                        .len()
+                        .saturating_sub(MAX_ZIP_IMPORT_ENTRIES);
 
-        let report = if lower.ends_with(".pdf") || bytes.starts_with(b"%PDF-") {
-            engine::submit_pdf(engine::PdfRequest {
-                vault: active.path.clone(),
-                command_id: cmd_id,
-                source: temp_file.clone(),
-                batch_id,
-                auth,
-                hooks: Hooks::default(),
-            })
-        } else if lower.ends_with(".html") || lower.ends_with(".htm") {
-            engine::submit_html(engine::HtmlRequest {
-                vault: active.path.clone(),
-                command_id: cmd_id,
-                source: temp_file.clone(),
-                batch_id,
-                auth,
-                hooks: Hooks::default(),
-            })
-        } else if lower.ends_with(".csv") {
-            engine::submit_csv(engine::CsvRequest {
-                vault: active.path.clone(),
-                command_id: cmd_id,
-                source: temp_file.clone(),
-                batch_id,
-                auth,
-                hooks: Hooks::default(),
-            })
-        } else if lower.ends_with(".txt") && std::str::from_utf8(&bytes).is_ok() {
-            engine::submit_fragment(engine::FragmentRequest {
-                vault: active.path.clone(),
-                command_id: cmd_id,
-                fragment: temp_file.clone(),
-                batch_id,
-                auth,
-                hooks: Hooks::default(),
-            })
-        } else {
-            let media_type = guess_media_type(&lower, &bytes);
-            engine::import_file(engine::ImportRequest {
-                vault: active.path.clone(),
-                command_id: cmd_id,
-                batch_id,
-                media_type: media_type.to_string(),
-                source: temp_file.clone(),
-                display_name: Some(filename.clone()),
-                auth,
-                hooks: Hooks::default(),
-            })
-        };
+                    for entry_name in insp.safe_bill_entries.iter().take(MAX_ZIP_IMPORT_ENTRIES) {
+                        let cap = (8 * 1024 * 1024usize).min(remaining_budget);
+                        let inner_bytes = match engine::csv_ingest::xlsx::extract_zip_entry(
+                            &bytes, entry_name, cap,
+                        ) {
+                            Ok(b) => {
+                                remaining_budget = remaining_budget.saturating_sub(b.len());
+                                b
+                            }
+                            Err(reason) => {
+                                failed_count += 1;
+                                entry_results.push(json!({
+                                    "filename": entry_name,
+                                    "ok": false,
+                                    "error": reason,
+                                }));
+                                continue;
+                            }
+                        };
+                        let inner_name = sanitize_filename(entry_name);
+                        match import_single_bytes(
+                            active,
+                            &inner_name,
+                            &inner_bytes,
+                            batch_id.clone(),
+                        ) {
+                            Ok(val) => {
+                                let is_reused = val["reused"].as_bool().unwrap_or(false);
+                                if is_reused {
+                                    reused_count += 1;
+                                } else {
+                                    imported_count += 1;
+                                }
+                                if val["outdated_rules"].as_bool().unwrap_or(false) {
+                                    any_outdated = true;
+                                }
+                                if first_source_id.is_none() {
+                                    first_source_id = val["source_id"].as_str().map(str::to_string);
+                                }
+                                if first_result.is_none() {
+                                    first_result = Some(val["result"].clone());
+                                }
+                                entry_results.push(val);
+                            }
+                            Err(resp) => {
+                                failed_count += 1;
+                                let err_json: Value = serde_json::from_slice(&resp.body)
+                                    .unwrap_or_else(|_| json!({ "error": "import_failed" }));
+                                entry_results.push(json!({
+                                    "filename": inner_name,
+                                    "ok": false,
+                                    "error": err_json["error"],
+                                    "message": err_json["message"],
+                                }));
+                            }
+                        }
+                    }
 
-        drop(tmp_guard);
+                    if imported_count == 0 && reused_count == 0 {
+                        return HttpResponse::error(
+                            400,
+                            "zip_import_failed",
+                            "压缩包内的账单文件均导入失败，请解压后逐个检查",
+                        );
+                    }
 
-        if report.code != EXIT_OK {
-            return map_engine_error(&report);
+                    return HttpResponse::json(
+                        200,
+                        json!({
+                            "ok": true,
+                            "filename": filename,
+                            "is_archive": true,
+                            "imported_count": imported_count,
+                            "reused_count": reused_count,
+                            "failed_count": failed_count,
+                            "skipped_count": skipped_overflow,
+                            "reused": imported_count == 0 && reused_count > 0 && failed_count == 0,
+                            "source_id": first_source_id,
+                            "outdated_rules": any_outdated,
+                            "result": first_result.unwrap_or_else(|| json!({})),
+                            "entries": entry_results,
+                        }),
+                    );
+                }
+            }
         }
 
-        let reused = report.body["storage_reused"].as_bool().unwrap_or(false)
-            || report.body["source_reused"].as_bool().unwrap_or(false)
-            || report.body["outcome"].as_str() == Some("AlreadyPreserved");
-
-        HttpResponse::json(
-            200,
-            json!({
-                "ok": true,
-                "filename": filename,
-                "reused": reused,
-                "result": report.body,
-            }),
-        )
+        match import_single_bytes(active, &filename, &bytes, batch_id) {
+            Ok(val) => HttpResponse::json(200, val),
+            Err(resp) => resp,
+        }
     })
 }
 
@@ -3178,14 +4220,17 @@ fn api_csv_promote(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     if parent_source_id.is_empty() || amount_text.is_empty() {
         return HttpResponse::error(400, "missing_fields", "缺少必填流水信息");
     }
-    if matches!(direction, "income" | "refund" | "neutral") {
+    if matches!(
+        direction,
+        "income" | "refund" | "neutral" | "closed" | "failed" | "cancelled"
+    ) {
         return HttpResponse::error(
             400,
             "csv_row_not_expense",
-            "仅支出类流水可转为正式账单；退款、收入或中性交易不应计入实付支出",
+            "仅支出类流水可转为正式账单；退款、交易关闭、收入或中性交易不应计入实付支出",
         );
     }
-    let Some(norm_amt) = crate::real_extract::normalize_amount_text(amount_text) else {
+    let Some(norm_amt) = normalize_user_amount(amount_text) else {
         return HttpResponse::error(400, "bad_amount", "该流水行金额格式无效，无法记为支出账单");
     };
     let Some(norm_cur) = crate::real_extract::normalize_currency(currency) else {
@@ -3201,6 +4246,35 @@ fn api_csv_promote(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         None
     } else {
         crate::real_extract::parse_date_token(date)
+    };
+
+    let row_hints = engine::csv_ingest::statement::infer_csv_row_hints(
+        merchant,
+        description,
+        category.as_deref(),
+    );
+    let effective_cycle = if billing_cycle.is_empty() || billing_cycle == "unknown" {
+        row_hints
+            .billing_cycle
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        billing_cycle.to_string()
+    };
+    let effective_category = category.filter(|s| !s.is_empty()).or(row_hints.category);
+    let effective_vendor = if merchant.is_empty() {
+        row_hints.vendor
+    } else {
+        Some(merchant.to_string())
+    };
+    let effective_plan = if description.is_empty() {
+        row_hints.plan_name
+    } else {
+        Some(description.to_string())
+    };
+    let effective_asset_kind = match effective_cycle.as_str() {
+        "monthly" | "yearly" | "quarterly" | "weekly" => "subscription",
+        "one_time" => "license",
+        _ => "general",
     };
 
     with_active(state, |active| {
@@ -3271,34 +4345,22 @@ fn api_csv_promote(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             let ann = engine::annotate_source(engine::AnnotateRequest {
                 vault: active.path.clone(),
                 source_id: new_source_id.clone(),
-                vendor: if merchant.is_empty() {
-                    None
-                } else {
-                    Some(merchant.to_string())
-                },
-                plan_name: if description.is_empty() {
-                    None
-                } else {
-                    Some(description.to_string())
-                },
+                vendor: effective_vendor,
+                plan_name: effective_plan,
                 account_label,
-                billing_cycle: Some(billing_cycle.to_string()),
-                category,
+                billing_cycle: Some(effective_cycle),
+                category: effective_category,
                 bill_date: norm_bill_date,
                 notes: Some(format!(
                     "源自 CSV 流水第 {row_number} 行（{parent_source_id}）"
                 )),
-                asset_kind: Some(
-                    if matches!(billing_cycle, "monthly" | "yearly" | "quarterly" | "weekly") {
-                        "subscription".into()
-                    } else {
-                        "general".into()
-                    },
-                ),
+                asset_kind: Some(effective_asset_kind.into()),
                 warranty_end: None,
                 license_key: None,
                 license_scope: None,
                 reimburse_status: None,
+                subscription_id: None,
+                is_addon_or_prorated: None,
                 auth,
             });
             if ann.code != EXIT_OK {
@@ -3352,7 +4414,7 @@ fn api_source_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         .map(str::to_string);
 
     let validated_amount = if let Some(raw_amt) = incoming_amt {
-        let Some(norm_amt) = crate::real_extract::normalize_amount_text(raw_amt) else {
+        let Some(norm_amt) = normalize_user_amount(raw_amt) else {
             return HttpResponse::error(400, "bad_amount", "金额格式不正确，例如 29.99 或 98");
         };
         let norm_cur = match incoming_cur {
@@ -3387,6 +4449,17 @@ fn api_source_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             );
         }
     };
+
+    let clear_period = body
+        .get("clear_period")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let subscription_id_update = body
+        .get("subscription_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let is_addon_update = body.get("is_addon_or_prorated").and_then(Value::as_bool);
+    let today_days = resolve_today_days(Some(req), Some(&body));
 
     with_active(state, |active| {
         let auth = active.auth();
@@ -3443,6 +4516,8 @@ fn api_source_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
                 .get("reimburse_status")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            subscription_id: subscription_id_update,
+            is_addon_or_prorated: is_addon_update,
             auth: auth.clone(),
         });
         if ann_rep.code != EXIT_OK {
@@ -3507,7 +4582,7 @@ fn api_source_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             }
         }
 
-        // 3. Handle service period fact
+        // 3. Handle service period fact (update or auditable clear_period)
         if let Some((ps, pe)) = validated_period {
             let changed = existing_per_fact.is_none_or(|f| {
                 f["value"]["period_start"].as_str() != Some(ps.as_str())
@@ -3530,10 +4605,60 @@ fn api_source_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
                     return map_engine_error(&rec);
                 }
             }
+        } else if clear_period {
+            if let Some(fact) = existing_per_fact {
+                let already_cleared = fact["value"]["period_start"].is_null()
+                    && fact["value"]["period_end"].is_null();
+                if !already_cleared {
+                    let cmd_id = ids::random_id("clrp_").unwrap_or_else(|_| "clrp_1".into());
+                    let clr = engine::clear_service_period_fact(engine::ClearPeriodRequest {
+                        vault: active.path.clone(),
+                        command_id: cmd_id,
+                        source_id: source_id.clone(),
+                        actor_id: WORKBENCH_ACTOR_ID.into(),
+                        auth,
+                    });
+                    if clr.code != EXIT_OK {
+                        return map_engine_error(&clr);
+                    }
+                }
+            }
         }
 
-        match build_workspace_snapshot(active, false) {
+        match build_workspace_snapshot_for_today(active, false, today_days) {
             Ok(snap) => HttpResponse::json(200, snap),
+            Err(resp) => resp,
+        }
+    })
+}
+
+fn api_source_reextract(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let source_id = body["source_id"].as_str().unwrap_or("").trim().to_string();
+    if source_id.is_empty() {
+        return HttpResponse::error(400, "source_id_required", "缺少要重新识别的账单编号");
+    }
+
+    let today_days = resolve_today_days(Some(req), Some(&body));
+    with_active(state, |active| {
+        let rep = engine::reextract_source(engine::ReextractRequest {
+            vault: active.path.clone(),
+            source_id: Some(source_id),
+            auth: active.auth(),
+        });
+        if rep.code != EXIT_OK {
+            return map_engine_error(&rep);
+        }
+        match build_workspace_snapshot_for_today(active, false, today_days) {
+            Ok(mut snap) => {
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("reextract".into(), rep.body);
+                }
+                HttpResponse::json(200, snap)
+            }
             Err(resp) => resp,
         }
     })
@@ -3560,6 +4685,7 @@ fn api_source_reimburse(req: &HttpRequest, state: &ServerState) -> HttpResponse 
         return HttpResponse::error(400, "bad_reimburse_status", "无效的报销状态");
     }
 
+    let today_days = resolve_today_days(Some(req), Some(&body));
     with_active(state, |active| {
         let rep = engine::annotate_source(engine::AnnotateRequest {
             vault: active.path.clone(),
@@ -3576,19 +4702,23 @@ fn api_source_reimburse(req: &HttpRequest, state: &ServerState) -> HttpResponse 
             license_key: None,
             license_scope: None,
             reimburse_status: Some(status),
+            subscription_id: None,
+            is_addon_or_prorated: None,
             auth: active.auth(),
         });
         if rep.code != EXIT_OK {
             return map_engine_error(&rep);
         }
-        match build_workspace_snapshot(active, false) {
+        match build_workspace_snapshot_for_today(active, false, today_days) {
             Ok(snap) => HttpResponse::json(200, snap),
             Err(resp) => resp,
         }
     })
 }
 
-fn api_clear_demo_pack(state: &ServerState) -> HttpResponse {
+fn api_clear_demo_pack(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = serde_json::from_slice::<Value>(&req.body).ok();
+    let today_days = resolve_today_days(Some(req), body.as_ref());
     with_active(state, |active| {
         let auth = active.auth();
         let raw = match engine::read_workspace_data(&active.path, &auth, false) {
@@ -3628,7 +4758,7 @@ fn api_clear_demo_pack(state: &ServerState) -> HttpResponse {
             }
         };
 
-        match build_workspace_snapshot(active, false) {
+        match build_workspace_snapshot_for_today(active, false, today_days) {
             Ok(mut updated) => {
                 if let Some(obj) = updated.as_object_mut() {
                     obj.insert("removed_count".into(), json!(removed));
@@ -3649,12 +4779,13 @@ fn api_source_delete(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     if source_id.is_empty() {
         return HttpResponse::error(400, "source_id_required", "缺少要移出的记录编号");
     }
+    let today_days = resolve_today_days(Some(req), Some(&body));
     with_active(state, |active| {
         let removed = match engine::delete_sources(&active.path, &[source_id], &active.auth()) {
             Ok(n) => n,
             Err(fail) => return map_engine_error(&fail.into_report()),
         };
-        match build_workspace_snapshot(active, false) {
+        match build_workspace_snapshot_for_today(active, false, today_days) {
             Ok(mut updated) => {
                 if let Some(obj) = updated.as_object_mut() {
                     obj.insert("removed_count".into(), json!(removed));
@@ -3685,6 +4816,7 @@ fn api_fact_undo(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         return HttpResponse::error(400, "missing_fields", "缺少要撤销的修改记录");
     }
 
+    let today_days = resolve_today_days(Some(req), Some(&body));
     with_active(state, |active| {
         let cmd_id = ids::random_id("undo_").unwrap_or_else(|_| "undo_1".into());
         let rep = engine::undo_decision(engine::UndoRequest {
@@ -3699,7 +4831,7 @@ fn api_fact_undo(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         if rep.code != EXIT_OK {
             return map_engine_error(&rep);
         }
-        match build_workspace_snapshot(active, false) {
+        match build_workspace_snapshot_for_today(active, false, today_days) {
             Ok(snap) => HttpResponse::json(200, snap),
             Err(resp) => resp,
         }
@@ -3770,47 +4902,99 @@ fn api_source_raw(req: &HttpRequest, state: &ServerState, source_id: &str) -> Ht
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
-                let (content_type, force_download, csp) = if download {
+                let (content_type, force_download, csp, body_bytes) = if download {
                     (
                         "application/octet-stream".to_string(),
                         true,
                         Some("sandbox; default-src 'none'"),
+                        bytes,
                     )
                 } else {
                     match base_mime.as_str() {
-                        "text/html" => (
-                            "text/html; charset=utf-8".to_string(),
-                            false,
-                            Some("sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"),
-                        ),
-                        "text/plain" | "text/csv" => (
-                            "text/plain; charset=utf-8".to_string(),
-                            false,
-                            Some("sandbox; default-src 'none'"),
-                        ),
-                        "application/pdf" => ("application/pdf".to_string(), false, None),
-                        "image/png" | "image/jpeg" | "image/webp" => (
-                            base_mime,
-                            false,
-                            Some("sandbox; default-src 'none'"),
-                        ),
+                        "text/html" => {
+                            let body = if std::str::from_utf8(&bytes).is_err() {
+                                engine::decode_html_bytes(&bytes, true)
+                                    .map(|(decoded, _)| decoded.into_bytes())
+                                    .unwrap_or(bytes)
+                            } else {
+                                bytes
+                            };
+                            (
+                                "text/html; charset=utf-8".to_string(),
+                                false,
+                                Some("sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"),
+                                body,
+                            )
+                        }
+                        "message/rfc822" | "multipart/related" => {
+                            if let Some(parsed) = crate::mime::parse_email_or_mhtml(&bytes) {
+                                if let Some(html_body) = parsed.html_body {
+                                    (
+                                        "text/html; charset=utf-8".to_string(),
+                                        false,
+                                        Some("sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"),
+                                        html_body.into_bytes(),
+                                    )
+                                } else {
+                                    let mut text_out = String::new();
+                                    if let Some(ref f) = parsed.headers.from {
+                                        text_out.push_str(&format!("From: {f}\n"));
+                                    }
+                                    if let Some(ref s) = parsed.headers.subject {
+                                        text_out.push_str(&format!("Subject: {s}\n"));
+                                    }
+                                    if let Some(ref d) = parsed.headers.date {
+                                        text_out.push_str(&format!("Date: {d}\n"));
+                                    }
+                                    if !text_out.is_empty() {
+                                        text_out.push('\n');
+                                    }
+                                    if let Some(tb) = parsed.text_body {
+                                        text_out.push_str(&tb);
+                                    }
+                                    (
+                                        "text/plain; charset=utf-8".to_string(),
+                                        false,
+                                        Some("sandbox; default-src 'none'"),
+                                        text_out.into_bytes(),
+                                    )
+                                }
+                            } else {
+                                (
+                                    "text/plain; charset=utf-8".to_string(),
+                                    false,
+                                    Some("sandbox; default-src 'none'"),
+                                    bytes,
+                                )
+                            }
+                        }
+                        "text/plain" | "text/csv" => {
+                            let body = if std::str::from_utf8(&bytes).is_err() {
+                                let (decoded, _) =
+                                    engine::csv_ingest::statement::decode_csv_bytes(&bytes);
+                                decoded.into_bytes()
+                            } else {
+                                bytes
+                            };
+                            (
+                                "text/plain; charset=utf-8".to_string(),
+                                false,
+                                Some("sandbox; default-src 'none'"),
+                                body,
+                            )
+                        }
+                        "application/pdf" => ("application/pdf".to_string(), false, None, bytes),
+                        "image/png" | "image/jpeg" | "image/webp" | "image/bmp" | "image/gif" => {
+                            (base_mime, false, Some("sandbox; default-src 'none'"), bytes)
+                        }
                         // Disallow active or ambiguous types (e.g. image/svg+xml, application/xhtml+xml, js/xml) inline
                         _ => (
                             "application/octet-stream".to_string(),
                             true,
                             Some("sandbox; default-src 'none'"),
+                            bytes,
                         ),
                     }
-                };
-                let body_bytes = if !download
-                    && content_type == "text/html; charset=utf-8"
-                    && std::str::from_utf8(&bytes).is_err()
-                {
-                    engine::decode_html_bytes(&bytes, true)
-                        .map(|(decoded, _)| decoded.into_bytes())
-                        .unwrap_or(bytes)
-                } else {
-                    bytes
                 };
                 let mut resp = HttpResponse::ok_bytes(&content_type, body_bytes);
                 if let Some(policy) = csp {
@@ -3835,51 +5019,196 @@ fn api_source_text(state: &ServerState, source_id: &str) -> HttpResponse {
     with_active(state, |active| {
         match engine::read_source_bytes(&active.path, source_id, &active.auth()) {
             Ok((bytes, media_type, display_name)) => {
-                let (kind, text) = if media_type == "application/pdf" || bytes.starts_with(b"%PDF-")
+                let lower = display_name.to_ascii_lowercase();
+                let base_mt = media_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let (kind, text, extraction_reason): (&str, String, Option<&str>) = if base_mt
+                    == "application/pdf"
+                    || lower.ends_with(".pdf")
+                    || engine::has_pdf_magic(&bytes)
                 {
-                    match crate::pdf_parse::extract_pages_for_redaction(&bytes) {
-                        Ok(pages) => {
+                    match crate::pdf_parse::extract_pages_with_meta(&bytes) {
+                        Ok((pages, meta)) => {
                             let mut buf = String::new();
+                            let mut has_any_text = false;
                             for (page_no, lines) in pages {
+                                let non_empty: Vec<&str> = lines
+                                    .iter()
+                                    .map(|l| l.trim())
+                                    .filter(|l| !l.is_empty())
+                                    .collect();
+                                if non_empty.is_empty() {
+                                    continue;
+                                }
+                                has_any_text = true;
                                 buf.push_str(&format!("--- 第 {page_no} 页 ---\n"));
-                                for line in lines {
-                                    buf.push_str(&line);
+                                for line in non_empty {
+                                    buf.push_str(line);
                                     buf.push('\n');
                                 }
                             }
-                            if buf.trim().is_empty() {
-                                (
-                                    "pdf_empty",
-                                    "该 PDF 未包含可直接读取的文字层（可能是图片扫描件）。原件已完整存证，您可直接在左侧查看原版 PDF 并手动补录金额与备注。".to_string(),
-                                )
+                            if !has_any_text || meta.extracted_chars == 0 {
+                                if meta.unmapped_glyph_runs > 0 {
+                                    (
+                                        "pdf_empty",
+                                        "该 PDF 包含未映射的自定义字体编码，静态解析无法直接还原文字。原件已完整存证，请在左侧查看原版 PDF 并手动补录。".to_string(),
+                                        Some("unmapped_font_encoding"),
+                                    )
+                                } else if meta.has_image_xobjects {
+                                    (
+                                        "pdf_empty",
+                                        "该 PDF 为图片扫描件，不包含可直接读取的文字层。原件已完整存证，您可直接在左侧查看原版 PDF 并手动补录金额与备注。".to_string(),
+                                        Some("scanned_pdf_no_text"),
+                                    )
+                                } else {
+                                    (
+                                        "pdf_empty",
+                                        "该 PDF 未包含可提取的文本内容。原件已完整存证，您可直接在左侧查看原版 PDF 并手动补录。".to_string(),
+                                        Some("no_extractable_text"),
+                                    )
+                                }
                             } else {
-                                ("pdf_text", buf)
+                                ("pdf_text", buf, None)
                             }
                         }
+                        Err(reason) => {
+                            let msg = if reason == "encrypted_pdf" {
+                                "该 PDF 设置了打开密码，无法自动提取文字。原件已完整存证，建议解密后重新导入或手动补录。".to_string()
+                            } else {
+                                format!("无法静态提取文字（原因：{reason}），原件已完整存证。")
+                            };
+                            ("pdf_unsupported", msg, Some(reason))
+                        }
+                    }
+                } else if matches!(base_mt.as_str(), "message/rfc822" | "multipart/related")
+                    || lower.ends_with(".eml")
+                    || lower.ends_with(".mhtml")
+                    || lower.ends_with(".mht")
+                    || crate::mime::looks_like_eml_or_mhtml(&bytes).is_some()
+                {
+                    if let Some(parsed) = crate::mime::parse_email_or_mhtml(&bytes) {
+                        let mut out = String::new();
+                        if let Some(ref f) = parsed.headers.from {
+                            out.push_str(&format!("发件人：{f}\n"));
+                        }
+                        if let Some(ref t) = parsed.headers.to {
+                            out.push_str(&format!("收件人：{t}\n"));
+                        }
+                        if let Some(ref s) = parsed.headers.subject {
+                            out.push_str(&format!("主题：{s}\n"));
+                        }
+                        if let Some(ref d) = parsed.headers.date {
+                            out.push_str(&format!("日期：{d}\n"));
+                        }
+                        if !out.is_empty() {
+                            out.push_str("---\n");
+                        }
+                        if let Some(ref html_body) = parsed.html_body {
+                            let lines = crate::html_dom::extract_visible_text_lines(html_body);
+                            for l in lines {
+                                out.push_str(&l);
+                                out.push('\n');
+                            }
+                        } else if let Some(ref plain) = parsed.text_body {
+                            out.push_str(plain);
+                        }
+                        let preview: String = out.chars().take(16_000).collect();
+                        ("email_text", preview, None)
+                    } else {
+                        let (decoded, _) = engine::csv_ingest::statement::decode_csv_bytes(&bytes);
+                        ("email_text", decoded.chars().take(16_000).collect(), None)
+                    }
+                } else if base_mt == engine::csv_ingest::XLSX_MEDIA_TYPE || lower.ends_with(".xlsx")
+                {
+                    match engine::csv_ingest::xlsx::parse_xlsx_rows(&bytes) {
+                        Ok(rows) => {
+                            let mut out = String::from("[Excel 工作簿文本预览]\n");
+                            for row in rows.iter().take(200) {
+                                out.push_str(&row.join("\t"));
+                                out.push('\n');
+                                if out.len() >= 16_000 {
+                                    break;
+                                }
+                            }
+                            ("xlsx_text", out.chars().take(16_000).collect(), None)
+                        }
                         Err(reason) => (
-                            "pdf_unsupported",
-                            format!("无法静态提取文字（原因：{reason}），原件已完整存证。"),
+                            "xlsx_unsupported",
+                            format!("无法读取工作簿文本（原因：{reason}），原件已完整存证。"),
+                            Some(reason),
                         ),
                     }
-                } else if media_type.starts_with("text/csv")
-                    || display_name.to_ascii_lowercase().ends_with(".csv")
-                {
-                    let (decoded, enc) = crate::real_extract::decode_csv_bytes(&bytes);
+                } else if base_mt == "text/csv" || lower.ends_with(".csv") {
+                    let (decoded, enc) = engine::csv_ingest::statement::decode_csv_bytes(&bytes);
                     let preview: String = decoded.chars().take(16_000).collect();
-                    ("csv_text", format!("[自动解码编码：{enc}]\n{preview}"))
-                } else if media_type.starts_with("text/html") {
-                    let (decoded, _) = crate::real_extract::decode_csv_bytes(&bytes);
-                    let lines = crate::real_extract::html_to_lines(&decoded);
-                    let joined: String = lines
-                        .into_iter()
-                        .map(|l| l.text)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ("html_text", joined)
-                } else if media_type.starts_with("image/") {
-                    ("image", String::new())
+                    (
+                        "csv_text",
+                        format!("[自动解码编码：{enc}]\n{preview}"),
+                        None,
+                    )
+                } else if base_mt == "text/html"
+                    || lower.ends_with(".html")
+                    || lower.ends_with(".htm")
+                {
+                    let decoded = engine::decode_html_bytes(&bytes, true)
+                        .map(|(s, _)| s)
+                        .unwrap_or_else(|| {
+                            engine::csv_ingest::statement::decode_csv_bytes(&bytes).0
+                        });
+                    let lines = crate::html_dom::extract_visible_text_lines(&decoded);
+                    let joined = lines.join("\n");
+                    ("html_text", joined.chars().take(16_000).collect(), None)
+                } else if matches!(base_mt.as_str(), "application/xml" | "text/xml")
+                    || lower.ends_with(".xml")
+                {
+                    if let Some(fp) = engine::csv_ingest::xlsx::parse_fapiao_xml(&bytes) {
+                        let mut out = String::from("[数电票 XML 摘要]\n");
+                        if let Some(ref t) = fp.invoice_type {
+                            out.push_str(&format!("票种：{t}\n"));
+                        }
+                        if let Some(ref n) = fp.invoice_number {
+                            out.push_str(&format!("发票号码：{n}\n"));
+                        }
+                        if let Some(ref s) = fp.seller_name {
+                            out.push_str(&format!("销售方：{s}\n"));
+                        }
+                        if let Some(ref b) = fp.buyer_name {
+                            out.push_str(&format!("购买方：{b}\n"));
+                        }
+                        if !fp.item_names.is_empty() {
+                            out.push_str(&format!("项目：{}\n", fp.item_names.join("、")));
+                        }
+                        if let Some(ref a) = fp.amount_text {
+                            out.push_str(&format!(
+                                "价税合计：{} {}{}\n",
+                                fp.currency,
+                                a,
+                                if fp.is_credit_note {
+                                    "（红字/冲红发票）"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                        if let Some(ref d) = fp.issue_date {
+                            out.push_str(&format!("开票日期：{d}\n"));
+                        }
+                        ("xml_text", out, None)
+                    } else {
+                        let (decoded, _) = engine::csv_ingest::statement::decode_csv_bytes(&bytes);
+                        ("xml_text", decoded.chars().take(16_000).collect(), None)
+                    }
+                } else if base_mt.starts_with("image/") {
+                    ("image", String::new(), None)
+                } else if base_mt == "text/plain" || lower.ends_with(".txt") {
+                    let (decoded, _) = engine::csv_ingest::statement::decode_csv_bytes(&bytes);
+                    ("plain_text", decoded.chars().take(16_000).collect(), None)
                 } else if let Ok(s) = std::str::from_utf8(&bytes) {
-                    ("plain_text", s.chars().take(16_000).collect())
+                    ("plain_text", s.chars().take(16_000).collect(), None)
                 } else {
                     (
                         "binary",
@@ -3887,6 +5216,7 @@ fn api_source_text(state: &ServerState, source_id: &str) -> HttpResponse {
                             "二进制原件（{} 字节），可点击上方按钮下载原件。",
                             bytes.len()
                         ),
+                        None,
                     )
                 };
                 HttpResponse::json(
@@ -3896,6 +5226,7 @@ fn api_source_text(state: &ServerState, source_id: &str) -> HttpResponse {
                         "kind": kind,
                         "media_type": media_type,
                         "display_name": display_name,
+                        "extraction_reason": extraction_reason,
                         "text": text,
                     }),
                 )
@@ -3974,7 +5305,10 @@ fn build_excel_csv_bytes(active: &ActiveVault) -> Result<Vec<u8>, HttpResponse> 
                 "monthly" => "月付",
                 "yearly" => "年付",
                 "quarterly" => "季付",
+                "semi_annual" => "半年付",
+                "biennial" => "两年付",
                 "weekly" => "周付",
+                "custom" => "自定义周期",
                 "one_time" => "一次性",
                 _ => "未标注",
             };
@@ -4213,6 +5547,608 @@ fn api_verify_package(req: &HttpRequest) -> HttpResponse {
     )
 }
 
+// --- Read-Only Mail Sync Loopback APIs (Format 6) ---
+
+fn parse_u16_field(val: Option<&Value>) -> Option<u16> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return u16::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<u16>().ok();
+    }
+    None
+}
+
+fn parse_u32_field(val: Option<&Value>) -> Option<u32> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        return trimmed.parse::<u32>().ok();
+    }
+    if v.is_null() {
+        return Some(0);
+    }
+    None
+}
+
+fn parse_usize_field(val: Option<&Value>) -> Option<usize> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return usize::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<usize>().ok();
+    }
+    None
+}
+
+fn mail_protection_label(protection: Option<ProtectionMode>) -> &'static str {
+    match protection {
+        Some(ProtectionMode::Passphrase) => "passphrase",
+        _ => "os-disk",
+    }
+}
+
+fn map_mail_imap_error(err: crate::mail_imap::MailError) -> HttpResponse {
+    let status = match err.code {
+        "mail_auth_failed" => 401,
+        "mail_mailbox_not_found" => 404,
+        "mail_too_large" => 413,
+        "mail_bad_config" => 400,
+        _ => 502,
+    };
+    HttpResponse::error(status, err.code, &err.message)
+}
+
+fn api_mail_accounts(state: &ServerState) -> HttpResponse {
+    with_active(state, |active| {
+        match engine::list_mail_accounts(&active.path, &active.auth()) {
+            Ok((accounts, protection)) => HttpResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "accounts": accounts.iter().map(engine::MailAccountPublic::to_json).collect::<Vec<_>>(),
+                    "presets": crate::mail_imap::provider_presets(),
+                    "protection": mail_protection_label(protection),
+                }),
+            ),
+            Err(fail) => map_engine_error(&fail.into_report()),
+        }
+    })
+}
+
+fn api_mail_account_save(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let account_id = body
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let provider = body["provider"]
+        .as_str()
+        .unwrap_or("custom")
+        .trim()
+        .to_string();
+    let label = body["label"].as_str().unwrap_or("").trim().to_string();
+    let default_account_label = body
+        .get("default_account_label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let allow_duplicate = body
+        .get("allow_duplicate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let host = body["host"].as_str().unwrap_or("").trim().to_string();
+    let port = match body.get("port") {
+        None | Some(Value::Null) => 993,
+        other => match parse_u16_field(other) {
+            Some(p) if p > 0 => p,
+            _ => return HttpResponse::error(400, "bad_mail_port", "IMAP 端口无效（通常为 993）"),
+        },
+    };
+    let username = body["username"].as_str().unwrap_or("").trim().to_string();
+    let secret = body
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| Zeroizing::new(s.to_string()));
+    let save_secret = body["save_secret"].as_bool().unwrap_or(true);
+    let mailbox = body["mailbox"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("INBOX")
+        .to_string();
+    let proxy_url = body
+        .get("proxy_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let default_days = match body.get("default_days") {
+        None => 90,
+        other => match parse_u32_field(other) {
+            Some(d) => d,
+            None => return HttpResponse::error(400, "bad_default_days", "时间范围天数格式无效"),
+        },
+    };
+    let search_query = body
+        .get("search_query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let extract_pdf_attachments = body["extract_pdf_attachments"].as_bool().unwrap_or(true);
+
+    if host.is_empty() {
+        return HttpResponse::error(400, "bad_mail_host", "请填写 IMAP 服务器地址");
+    }
+    if username.is_empty() {
+        return HttpResponse::error(400, "bad_mail_username", "请填写邮箱地址 / 用户名");
+    }
+
+    with_active(state, |active| {
+        let auth = active.auth();
+        let saved = match engine::save_mail_account(engine::SaveMailAccountRequest {
+            vault: active.path.clone(),
+            auth: auth.clone(),
+            account_id,
+            provider,
+            label,
+            default_account_label,
+            enabled,
+            allow_duplicate,
+            host,
+            port,
+            username,
+            secret,
+            save_secret,
+            mailbox,
+            proxy_url,
+            default_days,
+            search_query,
+            extract_pdf_attachments,
+        }) {
+            Ok(acc) => acc,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        };
+        let accounts = engine::list_mail_accounts(&active.path, &auth)
+            .map(|(list, _)| {
+                list.iter()
+                    .map(engine::MailAccountPublic::to_json)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|_| vec![saved.to_json()]);
+        HttpResponse::json(
+            200,
+            json!({
+                "ok": true,
+                "account": saved.to_json(),
+                "accounts": accounts,
+            }),
+        )
+    })
+}
+
+fn api_mail_account_delete(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let account_id = body["account_id"].as_str().unwrap_or("").trim().to_string();
+    if account_id.is_empty() {
+        return HttpResponse::error(400, "account_id_required", "缺少要删除的邮箱配置编号");
+    }
+
+    with_active(state, |active| {
+        let auth = active.auth();
+        let deleted = match engine::delete_mail_account(&active.path, &account_id, &auth) {
+            Ok(d) => d,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        };
+        let accounts = engine::list_mail_accounts(&active.path, &auth)
+            .map(|(list, _)| {
+                list.iter()
+                    .map(engine::MailAccountPublic::to_json)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        HttpResponse::json(
+            200,
+            json!({
+                "ok": true,
+                "deleted": deleted,
+                "account_id": account_id,
+                "accounts": accounts,
+            }),
+        )
+    })
+}
+
+fn api_mail_test(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let active = match get_active_vault(state) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let account_id = body
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let temp_secret = body
+        .get("temp_secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            body.get("secret")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|s| Zeroizing::new(s.to_string()));
+
+    let cfg = if let Some(acc_id) = account_id {
+        let provider_override = body
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let host_override = body
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let port_override = match body.get("port") {
+            None | Some(Value::Null) => None,
+            other => match parse_u16_field(other) {
+                Some(p) if p > 0 => Some(p),
+                _ => {
+                    return HttpResponse::error(
+                        400,
+                        "bad_mail_port",
+                        "IMAP 端口无效（通常为 993）",
+                    );
+                }
+            },
+        };
+        let username_override = body
+            .get("username")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let proxy_override = body.get("proxy_url").map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let _op_guard = active
+            .op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match engine::resolve_mail_test_config(engine::MailTestTarget::SavedAccount {
+            vault: active.path.clone(),
+            auth: active.auth(),
+            account_id: acc_id,
+            temp_secret,
+            provider_override,
+            host_override,
+            port_override,
+            username_override,
+            proxy_override,
+        }) {
+            Ok(c) => c,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        }
+    } else {
+        let provider = body["provider"]
+            .as_str()
+            .unwrap_or("custom")
+            .trim()
+            .to_string();
+        let host = body["host"].as_str().unwrap_or("").trim().to_string();
+        let port = match body.get("port") {
+            None | Some(Value::Null) => 993,
+            other => match parse_u16_field(other) {
+                Some(p) if p > 0 => p,
+                _ => {
+                    return HttpResponse::error(
+                        400,
+                        "bad_mail_port",
+                        "IMAP 端口无效（通常为 993）",
+                    );
+                }
+            },
+        };
+        let username = body["username"].as_str().unwrap_or("").trim().to_string();
+        let proxy_url = body
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let secret = temp_secret.unwrap_or_else(|| Zeroizing::new(String::new()));
+        // Inline test runs with NO vault lock held
+        return match engine::test_mail_connection(engine::MailTestTarget::Inline {
+            provider,
+            host,
+            port,
+            username,
+            secret,
+            proxy_url,
+        }) {
+            Ok(res) => HttpResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "capabilities": res.capabilities,
+                    "has_gmail_ext": res.has_gmail_ext,
+                    "mailboxes": res.mailboxes.iter().map(|m| json!({
+                        "name": m.name,
+                        "selectable": m.selectable,
+                        "is_gmail_all": m.is_gmail_all,
+                    })).collect::<Vec<_>>(),
+                }),
+            ),
+            Err(fail) => map_engine_error(&fail.into_report()),
+        };
+    };
+
+    // Network I/O runs with NO vault lock held
+    match crate::mail_imap::test_connection_and_list(&cfg) {
+        Ok(res) => HttpResponse::json(
+            200,
+            json!({
+                "ok": true,
+                "capabilities": res.capabilities,
+                "has_gmail_ext": res.has_gmail_ext,
+                "mailboxes": res.mailboxes.iter().map(|m| json!({
+                    "name": m.name,
+                    "selectable": m.selectable,
+                    "is_gmail_all": m.is_gmail_all,
+                })).collect::<Vec<_>>(),
+            }),
+        ),
+        Err(err) => map_mail_imap_error(err),
+    }
+}
+
+fn api_mail_preview(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let account_id = body["account_id"].as_str().unwrap_or("").trim().to_string();
+    if account_id.is_empty() {
+        return HttpResponse::error(400, "account_id_required", "请先选择要同步的邮箱配置");
+    }
+    let temp_secret = body
+        .get("temp_secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            body.get("secret")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|s| Zeroizing::new(s.to_string()));
+    let mailbox = body
+        .get("mailbox")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let days = match body.get("days") {
+        None => None,
+        other => match parse_u32_field(other) {
+            Some(d) => Some(d),
+            None => return HttpResponse::error(400, "bad_days", "时间范围天数格式无效"),
+        },
+    };
+    let search_query = body
+        .get("search_query")
+        .map(|v| v.as_str().unwrap_or("").trim().to_string());
+    let max_items = match body.get("max_items") {
+        None | Some(Value::Null) => None,
+        other => match parse_usize_field(other) {
+            Some(m) if m > 0 => Some(m),
+            _ => return HttpResponse::error(400, "bad_max_items", "预览数量上限无效"),
+        },
+    };
+
+    let active = match get_active_vault(state) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let auth = active.auth();
+    let params = engine::MailPreviewParams {
+        vault: active.path.clone(),
+        auth: auth.clone(),
+        account_id: account_id.clone(),
+        temp_secret,
+        mailbox,
+        days,
+        search_query,
+        max_items,
+    };
+
+    let (cfg, imap_req) = {
+        let _op_guard = active
+            .op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match engine::prepare_mail_preview(&params) {
+            Ok(pair) => pair,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        }
+    };
+
+    // Network I/O runs with NO vault lock held
+    let raw = match crate::mail_imap::preview_messages(&cfg, &imap_req) {
+        Ok(r) => r,
+        Err(err) => return map_mail_imap_error(err),
+    };
+
+    let preview = {
+        let _op_guard = active
+            .op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match engine::annotate_mail_preview_synced(&active.path, &auth, &account_id, raw) {
+            Ok(p) => p,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        }
+    };
+
+    HttpResponse::json(
+        200,
+        json!({
+            "ok": true,
+            "mailbox": preview.mailbox,
+            "uidvalidity": preview.uidvalidity,
+            "total_matched": preview.total_matched,
+            "items": preview.items.iter().map(engine::MailPreviewEntry::to_json).collect::<Vec<_>>(),
+        }),
+    )
+}
+
+fn api_mail_sync(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let account_id = body["account_id"].as_str().unwrap_or("").trim().to_string();
+    if account_id.is_empty() {
+        return HttpResponse::error(400, "account_id_required", "请先选择要同步的邮箱配置");
+    }
+    let temp_secret = body
+        .get("temp_secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            body.get("secret")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|s| Zeroizing::new(s.to_string()));
+    let mailbox = body
+        .get("mailbox")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let uids: Vec<u32> = body
+        .get("uids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+                })
+                .filter(|&u| u > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    if uids.is_empty() {
+        return HttpResponse::error(400, "uids_required", "请先勾选至少一封要同步的邮件");
+    }
+    let extract_pdf_attachments = body.get("extract_pdf_attachments").and_then(Value::as_bool);
+
+    let active = match get_active_vault(state) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let auth = active.auth();
+    let params = engine::MailSyncParams {
+        vault: active.path.clone(),
+        auth: auth.clone(),
+        account_id,
+        temp_secret,
+        mailbox,
+        uids,
+        extract_pdf_attachments,
+    };
+
+    let plan = {
+        let _op_guard = active
+            .op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match engine::prepare_mail_sync_plan(&params) {
+            Ok(p) => p,
+            Err(fail) => return map_engine_error(&fail.into_report()),
+        }
+    };
+
+    // Network IMAP fetch runs with NO vault lock held
+    let (uidvalidity, fetched) =
+        match crate::mail_imap::fetch_messages(&plan.connect_cfg, &plan.mailbox, &plan.uids) {
+            Ok(pair) => pair,
+            Err(err) => return map_mail_imap_error(err),
+        };
+
+    // Local ingestion & workspace snapshot run serialized under op_lock
+    let _op_guard = active
+        .op_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let synced = match engine::ingest_fetched_mail_messages(
+        &active.path,
+        &auth,
+        &plan,
+        uidvalidity,
+        fetched,
+    ) {
+        Ok(r) => r,
+        Err(fail) => return map_engine_error(&fail.into_report()),
+    };
+    let today_days = resolve_today_days(Some(req), Some(&body));
+    let workspace = match build_workspace_snapshot_for_today(&active, false, today_days) {
+        Ok(snap) => snap,
+        Err(resp) => return resp,
+    };
+
+    HttpResponse::json(
+        200,
+        json!({
+            "ok": true,
+            "mailbox": synced.mailbox,
+            "uidvalidity": synced.uidvalidity,
+            "synced_count": synced.synced_count,
+            "pdf_attachment_count": synced.pdf_attachment_count,
+            "reused_count": synced.reused_count,
+            "skipped_count": synced.skipped_count,
+            "failed_count": synced.failed_count,
+            "entries": synced.entries,
+            "workspace": workspace,
+        }),
+    )
+}
+
 // --- Pure-Rust Minimal Store ZIP Builder (CRC32, zero extra crates) ---
 
 fn crc32_slices(slices: &[&[u8]]) -> u32 {
@@ -4320,7 +6256,54 @@ fn build_store_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, HttpRespons
 
 fn map_engine_error(report: &Report) -> HttpResponse {
     let reason = report.body["reason"].as_str().unwrap_or("operation_failed");
-    let (status, friendly) = match reason {
+    if let Some(mail_msg) = report.body["mail_error"].as_str() {
+        let status = match reason {
+            "mail_auth_failed" => 401,
+            "mail_mailbox_not_found" => 404,
+            "mail_too_large" => 413,
+            "mail_bad_config" => 400,
+            _ => 502,
+        };
+        return HttpResponse::json(
+            status,
+            json!({
+                "ok": false,
+                "error": reason,
+                "message": mail_msg,
+                "detail": report.body,
+            }),
+        );
+    }
+    let dynamic_budget_msg: String;
+    let (status, friendly): (u16, &str) = match reason {
+        "duplicate_mail_account" => (
+            409,
+            "该邮箱与文件夹配置已存在，请直接编辑现有配置或更换要同步的文件夹",
+        ),
+        "mail_account_not_found" => (404, "未找到对应的邮箱配置"),
+        "subscription_not_found" => (404, "未找到对应的订阅方案"),
+        "bad_vendor" => (400, "商家或服务名称不能为空且不能包含控制字符"),
+        "bad_cadence_unit" | "bad_cadence_count" => (400, "计费周期参数无效"),
+        "bad_lifecycle_status" => (400, "订阅状态选项无效"),
+        "bad_phase_kind" => (400, "价格阶段类型无效"),
+        "bad_duration_cycles" => (400, "优惠或试用持续期数无效"),
+        "bad_personal_share_ratio" => (400, "个人分摊比例需大于 0 且不超过 100%"),
+        "bad_date" => (400, "日期格式无效，请使用 YYYY-MM-DD"),
+        "bad_amount" => (400, "金额格式不正确，例如 29.99 或 0"),
+        "bad_subscription_id" => (400, "订阅编号格式无效"),
+        "bad_insights_scope" => (400, "统计视角选项无效"),
+        "bad_fx_rate" => (400, "汇率必须为大于 0 的有效数字"),
+        "bad_fx_reference_date" => (400, "汇率参考日期格式无效"),
+        "mail_secret_required" | "empty_mail_secret" => {
+            (401, "请输入邮箱应用专用密码或授权码后再试")
+        }
+        "bad_mail_provider" => (400, "不支持该邮箱服务商预设"),
+        "bad_mail_host" => (400, "IMAP 服务器地址格式无效"),
+        "bad_mail_port" => (400, "IMAP 端口无效（通常为 993）"),
+        "bad_mail_username" => (400, "邮箱地址 / 用户名格式无效"),
+        "bad_mail_label" | "bad_mail_mailbox" | "bad_mail_field" | "bad_mail_account_id" => {
+            (400, "邮箱配置参数格式无效")
+        }
         "passphrase_required" => (401, "该账本已加密，请输入密码或离线恢复密钥"),
         "invalid_passphrase" => (401, "密码不正确，请重新输入"),
         "invalid_recovery_key" | "bad_recovery_key_format" => {
@@ -4335,10 +6318,40 @@ fn map_engine_error(report: &Report) -> HttpResponse {
         "not_a_vault" | "vault_missing" => (404, "该路径不是有效的 SubVault 账本文件夹"),
         "requires_format_6" => (400, "该文件夹是旧版测试账本，请新建正式本地账本使用"),
         "invalid_pdf_header" => (400, "该文件不是有效的 PDF 文件"),
-        "invalid_utf8" => (400, "该 HTML/文本文件不是有效的 UTF-8 编码"),
+        "invalid_utf8" => (
+            400,
+            "无法识别该网页或文本文件的字符编码（已尝试 UTF-8、UTF-16、GB18030、Big5、Shift_JIS、Windows-1252）",
+        ),
         "empty_pdf" | "empty_html" | "empty_csv" | "empty_fragment" => {
             (400, "文件内容为空，无法导入")
         }
+        "over_line" => (400, "文本文件存在超长单行，请检查格式或另存为 PDF/HTML"),
+        "too_many_candidates" => (400, "该文件包含过多候选金额条目，超出单文件解析上限"),
+        "encrypted_zip" => (
+            400,
+            "这是加密压缩包（如支付宝/微信导出的带密码 .zip），请先输入密码解压出 .csv 或 .xlsx 后再拖入",
+        ),
+        "encrypted_or_legacy_xls" => (
+            400,
+            "这是旧版 .xls 或带密码保护的 Excel 文件，请先用 Excel/WPS 另存为无密码的 .xlsx 或 .csv 后再导入",
+        ),
+        "xlsx_encrypted" => (
+            400,
+            "该 .xlsx 文件已设置打开密码，请先取消密码保护后再导入",
+        ),
+        "invalid_xlsx" => (
+            400,
+            "该文件不是有效的 .xlsx 工作簿，请核对文件格式或另存为 .xlsx/.csv",
+        ),
+        "zip_no_supported_files" => (
+            400,
+            "该压缩包内未找到可识别的账单文件（支持 PDF / HTML / EML / MHTML / CSV / XLSX / XML / TXT / 图片）",
+        ),
+        "unsupported_reextract_format" => (
+            400,
+            "该原件为图片或不支持自动重解析的格式，请在详情面板中手动补录",
+        ),
+        "manual_or_promoted_source" => (400, "手动录入或流水转入的记录无需重新解析原件"),
         "bad_display_name" => (400, "文件名包含不支持的字符或长度超限"),
         "bad_bill_date" => (400, "账单日期格式无效，请使用 YYYY-MM-DD"),
         "bad_warranty_end" => (400, "保修截止日期格式无效，请使用 YYYY-MM-DD"),
@@ -4352,7 +6365,20 @@ fn map_engine_error(report: &Report) -> HttpResponse {
         "bad_currency" => (400, "不支持该币种代码"),
         "unknown_source" => (404, "未找到对应的账单记录"),
         "network_filesystem" => (400, "不支持在网络共享盘上直接打开账本，请先复制到本机磁盘"),
-        "over_input_budget" => (413, "文件体积超出单文件安全上限"),
+        "over_input_budget" => {
+            if let Some(lim) = report.body["limit"].as_u64() {
+                if lim >= 1024 * 1024 {
+                    dynamic_budget_msg =
+                        format!("文件体积超出单文件安全上限（上限 {} MiB）", lim / (1024 * 1024));
+                } else {
+                    dynamic_budget_msg =
+                        format!("文件体积超出单文件安全上限（上限 {} KiB）", lim / 1024);
+                }
+                (413, dynamic_budget_msg.as_str())
+            } else {
+                (413, "文件体积超出单文件安全上限（上限 8 MiB）")
+            }
+        }
         "revision_conflict" | "successor_conflict" => (409, "该记录刚刚已被修改，请刷新后重试"),
         "object_missing" | "hash_mismatch" => {
             (500, "检测到账本原件缺失或哈希校验不通过，请核查磁盘备份")
@@ -4369,6 +6395,67 @@ fn map_engine_error(report: &Report) -> HttpResponse {
             "detail": report.body,
         }),
     )
+}
+
+fn normalize_user_amount(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\u{00a0}', " ");
+    let s_trim = s.trim();
+    if s_trim.is_empty() {
+        return None;
+    }
+    s = s_trim.to_string();
+    // Strip common pasted currency prefixes (e.g. "US$ 20.00", "¥68.00", "RMB 199", "€15.00")
+    for prefix in [
+        "US$", "HK$", "CA$", "AU$", "NT$", "JP¥", "JP￥", "CN¥", "CN￥", "RMB", "CNY", "USD",
+        "EUR", "GBP", "JPY", "HKD", "CAD", "AUD", "SGD", "TWD", "KRW", "CHF", "S$", "A$", "C$",
+        "¥", "￥", "$", "€", "£", "₩",
+    ] {
+        let up = s.to_ascii_uppercase();
+        if up.starts_with(&prefix.to_ascii_uppercase()) {
+            let byte_len = prefix.len();
+            if s.is_char_boundary(byte_len) {
+                s = s[byte_len..].trim().to_string();
+                break;
+            }
+        }
+    }
+    for suffix in [
+        "元", "円", "圆", "块", "RMB", "CNY", "USD", "EUR", "GBP", "JPY",
+    ] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    // Support single EU decimal comma when no dot exists (e.g. "15,99")
+    let cleaned = if !s.contains('.') && s.matches(',').count() == 1 {
+        if let Some((whole, frac)) = s.split_once(',') {
+            if !whole.is_empty() && (frac.len() == 1 || frac.len() == 2) {
+                format!("{whole}.{frac}")
+            } else {
+                s.replace(',', "")
+            }
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    crate::real_extract::normalize_amount_text(&cleaned)
+}
+
+fn parse_csv_provenance(notes: Option<&str>) -> Option<(String, u64)> {
+    let text = notes?;
+    let after_row = text.split_once("源自 CSV 流水第 ")?.1;
+    let (row_str, rest) = after_row.split_once(" 行")?;
+    let row_number: u64 = row_str.trim().parse().ok()?;
+    let after_open = rest.split_once('（').or_else(|| rest.split_once('('))?.1;
+    let parent_id = after_open.split(['）', ')', ' ', '\n']).next()?.trim();
+    if ids::is_prefixed_id(parent_id, "src_") {
+        Some((parent_id.to_string(), row_number))
+    } else {
+        None
+    }
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -4440,8 +6527,27 @@ fn guess_media_type(lower_name: &str, bytes: &[u8]) -> &'static str {
         || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
     {
         "image/jpeg"
-    } else if lower_name.ends_with(".webp") {
+    } else if lower_name.ends_with(".webp")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+    {
         "image/webp"
+    } else if lower_name.ends_with(".bmp") || bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if lower_name.ends_with(".gif")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+    {
+        "image/gif"
+    } else if lower_name.ends_with(".heic") || lower_name.ends_with(".heif") {
+        "image/heic"
+    } else if lower_name.ends_with(".eml") {
+        "message/rfc822"
+    } else if lower_name.ends_with(".mhtml") || lower_name.ends_with(".mht") {
+        "multipart/related"
+    } else if lower_name.ends_with(".xlsx") {
+        engine::csv_ingest::XLSX_MEDIA_TYPE
+    } else if lower_name.ends_with(".xml") {
+        "application/xml"
     } else if lower_name.ends_with(".txt") {
         "text/plain;charset=utf-8"
     } else {
@@ -4582,4 +6688,1118 @@ fn parse_iso_days(s: &str) -> Option<i64> {
 fn format_epoch_days(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod wave2b_workbench_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WSEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct WbTmp(PathBuf);
+    impl WbTmp {
+        fn new(label: &str) -> Self {
+            let n = WSEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "subvault-w2b-wb-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for WbTmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<&[u8]>,
+    ) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let bytes = body.unwrap_or(&[]);
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-SubVault-Token: {token}\r\nConnection: close\r\n",
+            addr.port()
+        );
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        if !bytes.is_empty() {
+            stream.write_all(bytes).unwrap();
+        }
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing http header separator");
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let content_type = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-type") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        (status, content_type, raw[split + 4..].to_vec())
+    }
+
+    fn post_json(addr: SocketAddr, path: &str, token: &str, payload: &Value) -> (u16, Value) {
+        let raw = serde_json::to_vec(payload).unwrap();
+        let (status, _, body) = http_req(addr, "POST", path, token, Some(&raw));
+        let val = serde_json::from_slice(&body).unwrap_or_else(|e| {
+            panic!(
+                "non-JSON response ({e}): {}",
+                String::from_utf8_lossy(&body)
+            )
+        });
+        (status, val)
+    }
+
+    fn get_json(addr: SocketAddr, path: &str, token: &str) -> (u16, Value) {
+        let (status, _, body) = http_req(addr, "GET", path, token, None);
+        let val = serde_json::from_slice(&body).unwrap_or_else(|e| {
+            panic!(
+                "non-JSON response ({e}): {}",
+                String::from_utf8_lossy(&body)
+            )
+        });
+        (status, val)
+    }
+
+    #[test]
+    fn helpers_normalize_amounts_parse_provenance_and_sniff_media() {
+        assert_eq!(normalize_user_amount("¥68.00").as_deref(), Some("68.00"));
+        assert_eq!(
+            normalize_user_amount("US$ 1,299.50").as_deref(),
+            Some("1299.50")
+        );
+        assert_eq!(normalize_user_amount("€15,99").as_deref(), Some("15.99"));
+        assert_eq!(normalize_user_amount("98元").as_deref(), Some("98.00"));
+        assert_eq!(normalize_user_amount("not-a-number"), None);
+
+        assert_eq!(
+            parse_csv_provenance(Some(
+                "源自 CSV 流水第 4 行（src_0123456789abcdef0123456789abcdef）"
+            )),
+            Some(("src_0123456789abcdef0123456789abcdef".into(), 4))
+        );
+        assert_eq!(
+            guess_media_type("shot.bin", b"RIFF\x00\x00\x00\x00WEBP"),
+            "image/webp"
+        );
+        assert_eq!(guess_media_type("shot.bmp", b"BM\x00\x00"), "image/bmp");
+        assert_eq!(guess_media_type("anim.gif", b"GIF89a"), "image/gif");
+        assert_eq!(guess_media_type("photo.heic", b"\x00\x00"), "image/heic");
+    }
+
+    #[test]
+    fn workbench_routes_eml_xlsx_xml_zip_scanned_pdf_reextract_and_csv_promote() {
+        let tmp = WbTmp::new("routes");
+        let vault = tmp.0.join("wb-vault");
+        let server = WorkbenchServer::start(WorkbenchOptions {
+            port: 0,
+            open_browser: false,
+            initial_vault: None,
+        })
+        .unwrap();
+        let addr = server.addr();
+        let tok = server.token().to_string();
+
+        // 1. Bootstrap reports features.reextract = true and 12 currencies
+        let (st, boot) = get_json(addr, "/api/bootstrap", &tok);
+        assert_eq!(st, 200);
+        assert_eq!(boot["features"]["reextract"], true);
+        assert_eq!(boot["currencies"].as_array().unwrap().len(), 12);
+
+        // Init vault
+        let (st, init_res) = post_json(
+            addr,
+            "/api/vault/init",
+            &tok,
+            &json!({ "path": vault.display().to_string(), "protection": "os-disk" }),
+        );
+        assert_eq!(st, 200, "init failed: {init_res}");
+
+        // 2. Import .eml -> extracts cleanly + /raw unwraps HTML while ?download=1 serves verbatim
+        let eml_raw = b"From: Kestrel Billing <billing@kestrel.example>\r\n\
+                        To: user@home.example\r\n\
+                        Subject: Receipt for Kestrel Pro Monthly\r\n\
+                        Date: Tue, 10 Mar 2026 08:00:00 +0000\r\n\
+                        MIME-Version: 1.0\r\n\
+                        Content-Type: text/html; charset=UTF-8\r\n\r\n\
+                        <html><body><h1>Kestrel Cloud</h1><p>Amount paid: $24.00</p><p>Date paid: 2026-03-10</p></body></html>";
+        let (st, r_eml) = post_json(
+            addr,
+            "/api/import",
+            &tok,
+            &json!({ "filename": "kestrel.eml", "content_base64": B64.encode(eml_raw) }),
+        );
+        assert_eq!(st, 200, "eml import failed: {r_eml}");
+        let eml_sid = r_eml["source_id"].as_str().unwrap().to_string();
+        assert_eq!(r_eml["result"]["extraction"], "matched");
+
+        let (st_inline, ct_inline, body_inline) = http_req(
+            addr,
+            "GET",
+            &format!("/api/sources/{eml_sid}/raw"),
+            &tok,
+            None,
+        );
+        assert_eq!(st_inline, 200);
+        assert!(ct_inline.starts_with("text/html"), "ct={ct_inline}");
+        assert!(String::from_utf8_lossy(&body_inline).contains("Amount paid: $24.00"));
+
+        let (st_dl, _, body_dl) = http_req(
+            addr,
+            "GET",
+            &format!("/api/sources/{eml_sid}/raw?download=1"),
+            &tok,
+            None,
+        );
+        assert_eq!(st_dl, 200);
+        assert_eq!(body_dl, eml_raw);
+
+        // 3. Reject encrypted ZIP and legacy OLE2 .xls with actionable Chinese 400
+        let enc_zip =
+            engine::csv_ingest::xlsx::build_test_zip(&[("alipay_2025.csv", b"secret", true, true)]);
+        let (st, r_enc) = post_json(
+            addr,
+            "/api/import",
+            &tok,
+            &json!({ "filename": "alipay.zip", "content_base64": B64.encode(&enc_zip) }),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(r_enc["error"], "encrypted_zip");
+
+        let ole_xls = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0];
+        let (st, r_ole) = post_json(
+            addr,
+            "/api/import",
+            &tok,
+            &json!({ "filename": "bank.xls", "content_base64": B64.encode(ole_xls) }),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(r_ole["error"], "encrypted_or_legacy_xls");
+
+        // 4. Unencrypted ZIP containing a CSV statement + XML fapiao unpacks safely
+        let csv_inner = "交易时间,交易对方,商品说明,收/支,金额(元),交易状态\n\
+                         2026-03-01 10:00:00,星澜算力,GPU 算力月卡,支出,99.00,交易成功\n\
+                         2026-03-02 11:00:00,星澜算力,取消订单,不计收支,99.00,交易关闭\n";
+        let ok_zip = engine::csv_ingest::xlsx::build_test_zip(&[
+            ("bills/alipay.csv", csv_inner.as_bytes(), true, false),
+            ("__MACOSX/._alipay.csv", b"junk", false, false),
+        ]);
+        let (st, r_zip) = post_json(
+            addr,
+            "/api/import",
+            &tok,
+            &json!({ "filename": "bills_bundle.zip", "content_base64": B64.encode(&ok_zip) }),
+        );
+        assert_eq!(st, 200, "zip import failed: {r_zip}");
+        assert_eq!(r_zip["is_archive"], true);
+        assert_eq!(r_zip["imported_count"], 1);
+        let csv_sid = r_zip["source_id"].as_str().unwrap().to_string();
+
+        // 5. Scanned (image-only) PDF returns pdf_empty + extraction_reason = scanned_pdf_no_text in /text
+        let scanned_pdf = b"%PDF-1.4\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >> endobj\n\
+            4 0 obj << /Length 14 >> stream\nq /Im0 Do Q\nendstream endobj\n\
+            5 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >> stream\n\x80\nendstream endobj\n\
+            trailer << /Root 1 0 R >>\n%%EOF\n";
+        let (st, r_scan) = post_json(
+            addr,
+            "/api/import",
+            &tok,
+            &json!({ "filename": "scanned.pdf", "content_base64": B64.encode(scanned_pdf) }),
+        );
+        assert_eq!(st, 200, "scanned pdf import failed: {r_scan}");
+        let scan_sid = r_scan["source_id"].as_str().unwrap().to_string();
+        let (st, scan_txt) = get_json(addr, &format!("/api/sources/{scan_sid}/text"), &tok);
+        assert_eq!(st, 200);
+        assert_eq!(scan_txt["kind"], "pdf_empty");
+        assert_eq!(scan_txt["extraction_reason"], "scanned_pdf_no_text");
+
+        // 6. BMP receipt serves inline image/bmp
+        let bmp = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00";
+        let (st, r_bmp) = post_json(
+            addr,
+            "/api/import",
+            &tok,
+            &json!({ "filename": "receipt.bmp", "content_base64": B64.encode(bmp) }),
+        );
+        assert_eq!(st, 200);
+        let bmp_sid = r_bmp["source_id"].as_str().unwrap().to_string();
+        let (st_bmp, ct_bmp, _) = http_req(
+            addr,
+            "GET",
+            &format!("/api/sources/{bmp_sid}/raw"),
+            &tok,
+            None,
+        );
+        assert_eq!(st_bmp, 200);
+        assert_eq!(ct_bmp, "image/bmp");
+
+        // 7. CSV promote: refuses "closed", accepts "unknown" & pasted "¥99.00", auto-infers cycle/category/asset_kind
+        let (st, r_closed) = post_json(
+            addr,
+            "/api/csv/promote",
+            &tok,
+            &json!({
+                "parent_source_id": csv_sid,
+                "row_number": 3,
+                "merchant": "星澜算力",
+                "description": "取消订单",
+                "date": "2026-03-02",
+                "currency": "CNY",
+                "amount_text": "99.00",
+                "direction": "closed"
+            }),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(r_closed["error"], "csv_row_not_expense");
+
+        let (st, r_prom) = post_json(
+            addr,
+            "/api/csv/promote",
+            &tok,
+            &json!({
+                "parent_source_id": csv_sid,
+                "row_number": 2,
+                "merchant": "星澜算力",
+                "description": "GPU 算力月卡",
+                "date": "2026-03-01",
+                "currency": "CNY",
+                "amount_text": "¥99.00",
+                "direction": "unknown"
+            }),
+        );
+        assert_eq!(st, 200, "promote failed: {r_prom}");
+        let prom_sid = r_prom["source_id"].as_str().unwrap().to_string();
+
+        // 8. Workspace exposes csv_provenance, extraction_reason, extraction_meta, status_flags split
+        let (st, ws) = get_json(addr, "/api/workspace", &tok);
+        assert_eq!(st, 200);
+        let items = ws["items"].as_array().unwrap();
+        let prom_item = items.iter().find(|i| i["source_id"] == prom_sid).unwrap();
+        assert_eq!(prom_item["annotation"]["billing_cycle"], "monthly");
+        assert_eq!(prom_item["annotation"]["asset_kind"], "subscription");
+        assert_eq!(prom_item["annotation"]["category"], "AI 工具");
+        assert_eq!(prom_item["csv_provenance"]["parent_source_id"], csv_sid);
+        assert_eq!(prom_item["csv_provenance"]["row_number"], 2);
+        assert_eq!(prom_item["parent_source_id"], csv_sid);
+        assert_eq!(prom_item["parent_row_number"], 2);
+
+        let scan_item = items.iter().find(|i| i["source_id"] == scan_sid).unwrap();
+        assert_eq!(scan_item["extraction_reason"], "scanned_pdf_no_text");
+        assert_eq!(scan_item["status_flags"]["has_amount_conflict"], false);
+        assert_eq!(scan_item["status_flags"]["has_period_conflict"], false);
+
+        // 9. POST /api/sources/reextract returns refreshed workspace snapshot + reextract summary
+        let (st, reex) = post_json(
+            addr,
+            "/api/sources/reextract",
+            &tok,
+            &json!({ "source_id": eml_sid }),
+        );
+        assert_eq!(st, 200, "reextract api failed: {reex}");
+        assert_eq!(reex["ok"], true);
+        assert_eq!(reex["reextract"]["extraction"], "matched");
+
+        server.stop();
+    }
+
+    fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn build_minimal_text_pdf(lines: &[&str]) -> Vec<u8> {
+        let mut stream = String::from("BT\n/F1 12 Tf\n36 720 Td\n16 TL\n");
+        for (idx, line) in lines.iter().enumerate() {
+            if idx > 0 {
+                stream.push_str("T* ");
+            }
+            let esc = pdf_ascii_escape(line);
+            stream.push_str(&format!("({esc}) Tj\n"));
+        }
+        stream.push_str("ET\n");
+        let raw = stream.as_bytes();
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let o1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let o3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+        );
+        let o4 = pdf.len();
+        pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", raw.len()).as_bytes());
+        pdf.extend_from_slice(raw);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let o5 = pdf.len();
+        pdf.extend_from_slice(
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in [o1, o2, o3, o4, o5] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    #[derive(Clone)]
+    struct TestImapMsg {
+        uid: u32,
+        internal_date: String,
+        bodystructure: String,
+        header_fields: Vec<u8>,
+        raw_eml: Vec<u8>,
+    }
+
+    struct LoopbackMockImap {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        commands: Arc<Mutex<Vec<String>>>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl LoopbackMockImap {
+        fn start(
+            expected_user: String,
+            expected_pass: String,
+            uidvalidity: u32,
+            messages: Vec<TestImapMsg>,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let commands = Arc::new(Mutex::new(Vec::new()));
+            let cmds_c = Arc::clone(&commands);
+
+            let join = thread::spawn(move || {
+                while !stop_c.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            serve_mock_imap_conn(
+                                stream,
+                                &expected_user,
+                                &expected_pass,
+                                uidvalidity,
+                                &messages,
+                                &cmds_c,
+                            );
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                stop,
+                commands,
+                join: Some(join),
+            }
+        }
+
+        fn recorded_commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for LoopbackMockImap {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn read_imap_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
+        let mut s = String::new();
+        let n = reader.read_line(&mut s).ok()?;
+        if n == 0 {
+            return None;
+        }
+        Some(s.trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    fn serve_mock_imap_conn(
+        stream: TcpStream,
+        expected_user: &str,
+        expected_pass: &str,
+        uidvalidity: u32,
+        messages: &[TestImapMsg],
+        commands: &Arc<Mutex<Vec<String>>>,
+    ) {
+        let mut reader = BufReader::new(stream);
+        let _ = reader
+            .get_mut()
+            .write_all(b"* OK [CAPABILITY IMAP4rev1 ID X-GM-EXT-1] Mock Ready\r\n");
+        let _ = reader.get_mut().flush();
+
+        while let Some(line) = read_imap_line(&mut reader) {
+            let mut parts = line.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("").to_string();
+            let rest = parts.next().unwrap_or("").to_string();
+            let upper = rest.to_ascii_uppercase();
+
+            if upper.starts_with("LOGIN ") {
+                commands.lock().unwrap().push("LOGIN".to_string());
+                let ulen: usize = rest
+                    .trim_end_matches('}')
+                    .rsplit_once('{')
+                    .and_then(|(_, n)| n.parse().ok())
+                    .unwrap_or(0);
+                let _ = reader.get_mut().write_all(b"+ go ahead\r\n");
+                let _ = reader.get_mut().flush();
+                let mut ubuf = vec![0u8; ulen];
+                if reader.read_exact(&mut ubuf).is_err() {
+                    break;
+                }
+                let Some(pline) = read_imap_line(&mut reader) else {
+                    break;
+                };
+                let plen: usize = pline
+                    .trim_end_matches('}')
+                    .rsplit_once('{')
+                    .and_then(|(_, n)| n.parse().ok())
+                    .unwrap_or(0);
+                let _ = reader.get_mut().write_all(b"+ go ahead\r\n");
+                let _ = reader.get_mut().flush();
+                let mut pbuf = vec![0u8; plen];
+                if reader.read_exact(&mut pbuf).is_err() {
+                    break;
+                }
+                let _ = read_imap_line(&mut reader);
+                if String::from_utf8_lossy(&ubuf) == expected_user
+                    && String::from_utf8_lossy(&pbuf) == expected_pass
+                {
+                    let _ = reader.get_mut().write_all(
+                        format!("{tag} OK [CAPABILITY IMAP4rev1 ID X-GM-EXT-1] Authenticated\r\n")
+                            .as_bytes(),
+                    );
+                } else {
+                    let _ = reader.get_mut().write_all(
+                        format!("{tag} NO [AUTHENTICATIONFAILED] Bad credentials\r\n").as_bytes(),
+                    );
+                }
+                let _ = reader.get_mut().flush();
+                continue;
+            }
+
+            if upper.starts_with("UID SEARCH ") && rest.ends_with('}') {
+                let lit_len: usize = rest
+                    .trim_end_matches('}')
+                    .rsplit_once('{')
+                    .and_then(|(_, n)| n.parse().ok())
+                    .unwrap_or(0);
+                let _ = reader.get_mut().write_all(b"+ go ahead\r\n");
+                let _ = reader.get_mut().flush();
+                let mut qbuf = vec![0u8; lit_len];
+                if reader.read_exact(&mut qbuf).is_err() {
+                    break;
+                }
+                let _ = read_imap_line(&mut reader);
+                commands.lock().unwrap().push(rest.clone());
+                let uids: Vec<String> = messages.iter().map(|m| m.uid.to_string()).collect();
+                let _ = reader.get_mut().write_all(
+                    format!("* SEARCH {}\r\n{tag} OK SEARCH done\r\n", uids.join(" ")).as_bytes(),
+                );
+                let _ = reader.get_mut().flush();
+                continue;
+            }
+
+            commands.lock().unwrap().push(rest.clone());
+
+            if upper == "CAPABILITY" {
+                let _ = reader.get_mut().write_all(
+                    format!("* CAPABILITY IMAP4rev1 ID X-GM-EXT-1\r\n{tag} OK CAPABILITY done\r\n")
+                        .as_bytes(),
+                );
+            } else if upper.starts_with("ID ") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("* ID NIL\r\n{tag} OK ID done\r\n").as_bytes());
+            } else if upper.starts_with("LIST ") {
+                let _ = reader.get_mut().write_all(
+                    format!(
+                        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                         * LIST (\\HasNoChildren \\All) \"/\" \"[Gmail]/All Mail\"\r\n\
+                         * LIST (\\HasNoChildren) \"/\" \"SubVault\"\r\n\
+                         {tag} OK LIST done\r\n"
+                    )
+                    .as_bytes(),
+                );
+            } else if upper.starts_with("EXAMINE ") {
+                let _ = reader.get_mut().write_all(
+                    format!(
+                        "* {} EXISTS\r\n* OK [UIDVALIDITY {uidvalidity}] UIDs valid\r\n{tag} OK [READ-ONLY] EXAMINE done\r\n",
+                        messages.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if upper.starts_with("UID SEARCH ") {
+                let uids: Vec<String> = messages.iter().map(|m| m.uid.to_string()).collect();
+                let _ = reader.get_mut().write_all(
+                    format!("* SEARCH {}\r\n{tag} OK SEARCH done\r\n", uids.join(" ")).as_bytes(),
+                );
+            } else if upper.starts_with("UID FETCH ") {
+                let after = &rest["UID FETCH ".len()..];
+                let (uid_set, items_str) = after.split_once(' ').unwrap_or(("", ""));
+                let wanted: BTreeSet<u32> = uid_set
+                    .split(',')
+                    .filter_map(|s| s.parse::<u32>().ok())
+                    .collect();
+                let items_up = items_str.to_ascii_uppercase();
+                for (idx, msg) in messages.iter().enumerate() {
+                    if !wanted.contains(&msg.uid) {
+                        continue;
+                    }
+                    let seq = idx + 1;
+                    let sz = msg.raw_eml.len();
+                    if items_up.contains("BODY.PEEK[]") {
+                        let _ = reader.get_mut().write_all(
+                            format!(
+                                "* {seq} FETCH (UID {} RFC822.SIZE {sz} BODY[] {{{sz}}}\r\n",
+                                msg.uid
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = reader.get_mut().write_all(&msg.raw_eml);
+                        let _ = reader.get_mut().write_all(b")\r\n");
+                    } else if items_up.contains("BODYSTRUCTURE") {
+                        let _ = reader.get_mut().write_all(
+                            format!(
+                                "* {seq} FETCH (UID {} RFC822.SIZE {sz} INTERNALDATE \"{}\" BODYSTRUCTURE {} BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] {{{}}}\r\n",
+                                msg.uid,
+                                msg.internal_date,
+                                msg.bodystructure,
+                                msg.header_fields.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = reader.get_mut().write_all(&msg.header_fields);
+                        let _ = reader.get_mut().write_all(b")\r\n");
+                    } else {
+                        let _ = reader.get_mut().write_all(
+                            format!("* {seq} FETCH (UID {} RFC822.SIZE {sz})\r\n", msg.uid)
+                                .as_bytes(),
+                        );
+                    }
+                }
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("{tag} OK UID FETCH done\r\n").as_bytes());
+            } else if upper == "LOGOUT" {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("* BYE Bye\r\n{tag} OK LOGOUT done\r\n").as_bytes());
+                let _ = reader.get_mut().flush();
+                break;
+            } else {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("{tag} BAD Unsupported\r\n").as_bytes());
+            }
+            let _ = reader.get_mut().flush();
+        }
+    }
+
+    #[test]
+    fn mail_accounts_crud_encrypts_at_rest_and_never_leaks_secret() {
+        let tmp = WbTmp::new("mail-crud");
+        let vault = tmp.0.join("pass-vault");
+        let server = WorkbenchServer::start(WorkbenchOptions {
+            port: 0,
+            open_browser: false,
+            initial_vault: None,
+        })
+        .unwrap();
+        let addr = server.addr();
+        let tok = server.token().to_string();
+
+        // 1. Bootstrap advertises features.mail_sync = true
+        let (st, boot) = get_json(addr, "/api/bootstrap", &tok);
+        assert_eq!(st, 200);
+        assert_eq!(boot["features"]["mail_sync"], true);
+
+        // 2. Init passphrase-protected Format 6 vault
+        let (st, init_res) = post_json(
+            addr,
+            "/api/vault/init",
+            &tok,
+            &json!({
+                "path": vault.display().to_string(),
+                "protection": "passphrase",
+                "passphrase": "vault-master-password-99"
+            }),
+        );
+        assert_eq!(st, 200, "init failed: {init_res}");
+
+        // 3. Initial GET /api/mail/accounts returns protection="passphrase" and presets
+        let (st, list0) = get_json(addr, "/api/mail/accounts", &tok);
+        assert_eq!(st, 200, "list failed: {list0}");
+        assert_eq!(list0["ok"], true);
+        assert_eq!(list0["protection"], "passphrase");
+        assert_eq!(list0["accounts"].as_array().unwrap().len(), 0);
+        assert!(list0["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "gmail"));
+
+        // 4. Create account with spaced Gmail App Password
+        let (st, saved) = post_json(
+            addr,
+            "/api/mail/accounts/save",
+            &tok,
+            &json!({
+                "provider": "gmail",
+                "label": "主 Gmail 账单",
+                "host": "imap.gmail.com",
+                "port": 993,
+                "username": "alice.billing@gmail.com",
+                "secret": "abcd efgh ijkl mnop",
+                "save_secret": true,
+                "mailbox": "SubVault/发票",
+                "proxy_url": "http://127.0.0.1:7890",
+                "default_days": 90,
+                "search_query": "receipt OR 发票",
+                "extract_pdf_attachments": true
+            }),
+        );
+        assert_eq!(st, 200, "save failed: {saved}");
+        let acc = &saved["account"];
+        let acc_id = acc["account_id"].as_str().unwrap().to_string();
+        assert_eq!(acc["has_saved_secret"], true);
+        assert!(acc.get("secret").is_none());
+        assert!(acc.get("secret_enc").is_none());
+
+        // 5. GET /api/mail/accounts never exposes secret or secret_enc
+        let (st, list1) = get_json(addr, "/api/mail/accounts", &tok);
+        assert_eq!(st, 200);
+        let raw_json = serde_json::to_string(&list1).unwrap();
+        assert!(!raw_json.contains("abcd"));
+        assert!(!raw_json.contains("mnop"));
+        assert!(!raw_json.contains("secret_enc"));
+        assert_eq!(list1["accounts"][0]["has_saved_secret"], true);
+
+        // 6. Verify ZERO plaintext appears in vault.db on disk in passphrase mode!
+        let db_bytes = fs::read(vault.join("vault.db")).unwrap();
+        for sensitive in [
+            "abcd efgh ijkl mnop",
+            "abcdefghijklmnop",
+            "alice.billing@gmail.com",
+            "主 Gmail 账单",
+            "imap.gmail.com",
+            "SubVault/发票",
+            "http://127.0.0.1:7890",
+            "receipt OR 发票",
+        ] {
+            assert!(
+                !bytes_contain(&db_bytes, sensitive.as_bytes()),
+                "plaintext leaked in vault.db: {sensitive}"
+            );
+        }
+
+        // 7. Editing existing account with empty secret and save_secret=true preserves secret
+        let (st, upd1) = post_json(
+            addr,
+            "/api/mail/accounts/save",
+            &tok,
+            &json!({
+                "account_id": acc_id,
+                "provider": "gmail",
+                "label": "主 Gmail 账单-改名",
+                "host": "imap.gmail.com",
+                "port": 993,
+                "username": "alice.billing@gmail.com",
+                "secret": "",
+                "save_secret": true,
+                "mailbox": "INBOX",
+                "proxy_url": "",
+                "default_days": 30,
+                "search_query": "",
+                "extract_pdf_attachments": true
+            }),
+        );
+        assert_eq!(st, 200, "update1 failed: {upd1}");
+        assert_eq!(upd1["account"]["has_saved_secret"], true);
+        assert_eq!(upd1["account"]["label"], "主 Gmail 账单-改名");
+
+        // 8. Editing with save_secret=false clears stored secret
+        let (st, upd2) = post_json(
+            addr,
+            "/api/mail/accounts/save",
+            &tok,
+            &json!({
+                "account_id": acc_id,
+                "provider": "gmail",
+                "label": "主 Gmail 账单-免存密",
+                "host": "imap.gmail.com",
+                "port": 993,
+                "username": "alice.billing@gmail.com",
+                "save_secret": false,
+                "mailbox": "INBOX",
+                "default_days": 30,
+                "extract_pdf_attachments": true
+            }),
+        );
+        assert_eq!(st, 200, "update2 failed: {upd2}");
+        assert_eq!(upd2["account"]["has_saved_secret"], false);
+
+        // 9. Delete account cleanly
+        let (st, del) = post_json(
+            addr,
+            "/api/mail/accounts/delete",
+            &tok,
+            &json!({ "account_id": acc_id }),
+        );
+        assert_eq!(st, 200, "delete failed: {del}");
+        assert_eq!(del["deleted"], true);
+        assert_eq!(del["accounts"].as_array().unwrap().len(), 0);
+
+        server.stop();
+    }
+
+    #[test]
+    fn mail_sync_loopback_mock_imap_preview_sync_pdf_and_incremental_dedup() {
+        let tmp = WbTmp::new("mail-sync");
+        let vault = tmp.0.join("sync-vault");
+
+        let pdf_bytes = build_minimal_text_pdf(&[
+            "INVOICE RECEIPT",
+            "Service: ChatGPT Plus Monthly",
+            "Total Paid: USD 20.00",
+        ]);
+        let eml_101 = format!(
+            concat!(
+                "From: \"OpenAI Billing\" <billing@openai.example>\r\n",
+                "To: alice@gmail.example\r\n",
+                "Date: Thu, 15 Oct 2026 10:23:14 +0800\r\n",
+                "Message-ID: <openai-101@openai.example>\r\n",
+                "Subject: Your receipt from OpenAI #101\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=\"MIX101\"\r\n\r\n",
+                "--MIX101\r\n",
+                "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+                "<html><body><h2>Receipt from OpenAI</h2><p>Amount paid: $20.00</p><p>Date paid: 2026-10-15</p></body></html>\r\n",
+                "--MIX101\r\n",
+                "Content-Type: application/pdf; name=\"invoice-openai.pdf\"\r\n",
+                "Content-Disposition: attachment; filename=\"invoice-openai.pdf\"\r\n",
+                "Content-Transfer-Encoding: base64\r\n\r\n",
+                "{}\r\n",
+                "--MIX101--\r\n"
+            ),
+            B64.encode(&pdf_bytes)
+        )
+        .into_bytes();
+        let hdr_101 = b"From: \"OpenAI Billing\" <billing@openai.example>\r\n\
+                        Subject: Your receipt from OpenAI #101\r\n\
+                        Date: Thu, 15 Oct 2026 10:23:14 +0800\r\n\
+                        Message-ID: <openai-101@openai.example>\r\n\r\n"
+            .to_vec();
+
+        let eml_102 = concat!(
+            "From: Kestrel Cloud <billing@kestrel.example>\r\n",
+            "To: alice@gmail.example\r\n",
+            "Date: Fri, 16 Oct 2026 09:00:00 +0800\r\n",
+            "Message-ID: <kestrel-102@kestrel.example>\r\n",
+            "Subject: Kestrel Cloud Monthly Invoice\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+            "<html><body><h2>Kestrel Cloud</h2><p>Amount paid: $15.00</p><p>Date paid: 2026-10-16</p></body></html>"
+        )
+        .as_bytes()
+        .to_vec();
+        let hdr_102 = b"From: Kestrel Cloud <billing@kestrel.example>\r\n\
+                        Subject: Kestrel Cloud Monthly Invoice\r\n\
+                        Date: Fri, 16 Oct 2026 09:00:00 +0800\r\n\
+                        Message-ID: <kestrel-102@kestrel.example>\r\n\r\n"
+            .to_vec();
+
+        let mock = LoopbackMockImap::start(
+            "alice@gmail.example".into(),
+            "testpass12345678".into(),
+            4242,
+            vec![
+                TestImapMsg {
+                    uid: 101,
+                    internal_date: "15-Oct-2026 10:23:14 +0800".into(),
+                    bodystructure: "((\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 110 1)(\"APPLICATION\" \"PDF\" (\"NAME\" \"invoice-openai.pdf\") NIL NIL \"BASE64\" 600) \"MIXED\")".into(),
+                    header_fields: hdr_101,
+                    raw_eml: eml_101,
+                },
+                TestImapMsg {
+                    uid: 102,
+                    internal_date: "16-Oct-2026 09:00:00 +0800".into(),
+                    bodystructure: "(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 110 1)".into(),
+                    header_fields: hdr_102,
+                    raw_eml: eml_102,
+                },
+            ],
+        );
+
+        let server = WorkbenchServer::start(WorkbenchOptions {
+            port: 0,
+            open_browser: false,
+            initial_vault: None,
+        })
+        .unwrap();
+        let addr = server.addr();
+        let tok = server.token().to_string();
+
+        // Init passphrase vault
+        let (st, _) = post_json(
+            addr,
+            "/api/vault/init",
+            &tok,
+            &json!({
+                "path": vault.display().to_string(),
+                "protection": "passphrase",
+                "passphrase": "sync-test-passphrase-42"
+            }),
+        );
+        assert_eq!(st, 200);
+
+        // 1. Inline POST /api/mail/test (with spaces in Gmail App Password -> normalized!)
+        let (st, test_res) = post_json(
+            addr,
+            "/api/mail/test",
+            &tok,
+            &json!({
+                "provider": "gmail",
+                "host": "127.0.0.1",
+                "port": mock.port,
+                "username": "alice@gmail.example",
+                "secret": "test pass 1234 5678",
+                "proxy_url": ""
+            }),
+        );
+        assert_eq!(st, 200, "inline test failed: {test_res}");
+        assert_eq!(test_res["ok"], true);
+        assert_eq!(test_res["has_gmail_ext"], true);
+        let boxes = test_res["mailboxes"].as_array().unwrap();
+        assert!(boxes.iter().any(|b| b["name"] == "INBOX"));
+        assert!(boxes.iter().any(|b| b["is_gmail_all"] == true));
+
+        // 2. Save account targeting dedicated label `SubVault`
+        let (st, save_res) = post_json(
+            addr,
+            "/api/mail/accounts/save",
+            &tok,
+            &json!({
+                "provider": "gmail",
+                "label": "我的 Gmail",
+                "host": "127.0.0.1",
+                "port": mock.port,
+                "username": "alice@gmail.example",
+                "secret": "test pass 1234 5678",
+                "save_secret": true,
+                "mailbox": "SubVault",
+                "default_days": 90,
+                "search_query": "",
+                "extract_pdf_attachments": true
+            }),
+        );
+        assert_eq!(st, 200, "save failed: {save_res}");
+        let acc_id = save_res["account"]["account_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 3. Preview -> 2 new items, UID 101 has PDF badge
+        let (st, prev1) = post_json(
+            addr,
+            "/api/mail/preview",
+            &tok,
+            &json!({ "account_id": acc_id, "mailbox": "SubVault", "days": 90, "search_query": "" }),
+        );
+        assert_eq!(st, 200, "preview1 failed: {prev1}");
+        assert_eq!(prev1["uidvalidity"], 4242);
+        let pitems = prev1["items"].as_array().unwrap();
+        assert_eq!(pitems.len(), 2);
+        let p101 = pitems.iter().find(|i| i["uid"] == 101).unwrap();
+        assert_eq!(p101["has_pdf_attachment"], true);
+        assert_eq!(p101["already_synced"], false);
+
+        // 4. Sync both UIDs with extract_pdf_attachments=true
+        let (st, sync1) = post_json(
+            addr,
+            "/api/mail/sync",
+            &tok,
+            &json!({
+                "account_id": acc_id,
+                "mailbox": "SubVault",
+                "uids": [101, 102],
+                "extract_pdf_attachments": true
+            }),
+        );
+        assert_eq!(st, 200, "sync1 failed: {sync1}");
+        assert_eq!(sync1["synced_count"], 2);
+        assert_eq!(sync1["pdf_attachment_count"], 1);
+        assert_eq!(sync1["reused_count"], 0);
+        assert_eq!(sync1["failed_count"], 0);
+        let ws_items = sync1["workspace"]["items"].as_array().unwrap();
+        assert_eq!(ws_items.len(), 3, "expected 2 .eml + 1 .pdf in workspace");
+        let pdf_item = ws_items
+            .iter()
+            .find(|i| i["media_type"] == "application/pdf")
+            .expect("extracted pdf should be in workspace");
+        assert_eq!(pdf_item["amount_fact"]["value"]["amount_text"], "20.00");
+        assert_eq!(pdf_item["annotation"]["bill_date"], "2026-10-15");
+        assert!(pdf_item["annotation"]["notes"]
+            .as_str()
+            .unwrap_or("")
+            .contains("来自邮件附件：Your receipt from OpenAI #101"));
+
+        // 5. Re-preview marks BOTH UIDs as already_synced = true
+        let (st, prev2) = post_json(
+            addr,
+            "/api/mail/preview",
+            &tok,
+            &json!({ "account_id": acc_id, "mailbox": "SubVault" }),
+        );
+        assert_eq!(st, 200, "preview2 failed: {prev2}");
+        for it in prev2["items"].as_array().unwrap() {
+            assert_eq!(it["already_synced"], true, "expected already_synced: {it}");
+        }
+
+        // 6. Verify ZERO plaintext folder/message-id/secret on disk in passphrase vault
+        let db_bytes = fs::read(vault.join("vault.db")).unwrap();
+        for sensitive in [
+            "testpass12345678",
+            "alice@gmail.example",
+            "我的 Gmail",
+            "<openai-101@openai.example>",
+            "<kestrel-102@kestrel.example>",
+            "SubVault",
+        ] {
+            assert!(
+                !bytes_contain(&db_bytes, sensitive.as_bytes()),
+                "plaintext leaked in vault.db: {sensitive}"
+            );
+        }
+
+        // 7. Verify protocol-level read-only commands ONLY
+        let cmds = mock.recorded_commands();
+        assert!(cmds
+            .iter()
+            .any(|c| c.to_ascii_uppercase().starts_with("EXAMINE ")));
+        assert!(cmds
+            .iter()
+            .any(|c| c.to_ascii_uppercase().contains("BODY.PEEK[]")));
+        for forbidden in [
+            "SELECT ", "STORE ", "EXPUNGE", "DELETE ", "APPEND ", "COPY ", "MOVE ",
+        ] {
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| c.to_ascii_uppercase().starts_with(forbidden)),
+                "forbidden write IMAP command sent: {forbidden}"
+            );
+        }
+
+        // 8. Export CSV NEVER contains mail account secret
+        let (st_csv, _, csv_bytes) = http_req(addr, "GET", "/api/export/csv", &tok, None);
+        assert_eq!(st_csv, 200);
+        assert!(!bytes_contain(&csv_bytes, b"testpass12345678"));
+
+        // 9. CLI `sync-mail --dry-run` works with passphrase file and sees both UIDs already synced
+        let pass_file = tmp.0.join("pass.txt");
+        fs::write(&pass_file, "sync-test-passphrase-42\n").unwrap();
+        let dry_rep = crate::execute(vec![
+            "sync-mail".into(),
+            "--vault".into(),
+            vault.display().to_string(),
+            "--account-id".into(),
+            acc_id.clone(),
+            "--dry-run".into(),
+            "--passphrase-file".into(),
+            pass_file.display().to_string(),
+        ]);
+        assert_eq!(
+            dry_rep.code, EXIT_OK,
+            "cli dry-run failed: {}",
+            dry_rep.body
+        );
+        assert_eq!(dry_rep.body["outcome"], "DryRun");
+        assert_eq!(dry_rep.body["new_count"], 0);
+        assert_eq!(dry_rep.body["already_synced_count"], 2);
+
+        // 10. Delete mail account keeps all 3 imported bills intact!
+        let (st, del_res) = post_json(
+            addr,
+            "/api/mail/accounts/delete",
+            &tok,
+            &json!({ "account_id": acc_id }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(del_res["deleted"], true);
+        let (st, ws_after) = get_json(addr, "/api/workspace", &tok);
+        assert_eq!(st, 200);
+        assert_eq!(ws_after["items"].as_array().unwrap().len(), 3);
+
+        // 11. CLI forbids raw `--mail-secret` argument
+        let cli_rep = crate::execute(vec![
+            "sync-mail".into(),
+            "--vault".into(),
+            vault.display().to_string(),
+            "--account-id".into(),
+            "mail_dummy".into(),
+            "--mail-secret".into(),
+            "plain-secret".into(),
+        ]);
+        assert_eq!(cli_rep.code, EXIT_USAGE);
+        assert_eq!(cli_rep.body["reason"], "mail_secret_cli_arg_forbidden");
+
+        server.stop();
+    }
 }
