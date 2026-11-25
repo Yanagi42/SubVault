@@ -1,0 +1,49 @@
+[package]
+name = "subvault-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "SubVault native desktop workbench (Windows WebView2 single-file app)."
+
+[[bin]]
+name = "SubVault"
+path = "src/main.rs"
+
+[dependencies]
+subvault = { path = ".." }
+tao = "0.37.1"
+wry = { version = "0.57.0", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+ico = "0.5.0"
+resvg = "0.48.1"
+tiny-skia = "0.12.0"
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3.6"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
