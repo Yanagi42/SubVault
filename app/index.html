@@ -21,7 +21,7 @@
         </div>
       </div>
       <h2>松手即可导入</h2>
-      <p>支持 PDF 发票、邮件 HTML、支付宝 / 微信 CSV、收据截图或整个文件夹</p>
+      <p>支持 PDF 发票、邮件 HTML / EML、支付宝 / 微信 CSV / XLSX、收据截图或整个文件夹</p>
       <div class="drop-overlay-meta">
         <span>重复文件自动去重</span>
         <span>·</span>
@@ -224,7 +224,7 @@
 
   <!-- 主工作台 -->
   <div id="screen-workspace" class="folio-app hidden">
-    <input id="file-picker-input" type="file" multiple accept=".pdf,.html,.htm,.csv,.txt,.png,.jpg,.jpeg,.webp" class="hidden">
+    <input id="file-picker-input" type="file" multiple accept=".pdf,.html,.htm,.eml,.mhtml,.mht,.csv,.xlsx,.xml,.zip,.txt,.png,.jpg,.jpeg,.webp,.bmp,.gif" class="hidden">
     <input id="folder-picker-input" type="file" webkitdirectory multiple class="hidden">
 
     <!-- 顶部极简浮空导览栏 -->
@@ -261,6 +261,7 @@
           <button class="dock-item active" data-nav="assets" type="button">账本</button>
           <button class="dock-item" data-nav="calendar" type="button">日历</button>
           <button class="dock-item" data-nav="insights" type="button">统计</button>
+          <button class="dock-item" data-nav="mail" type="button" id="dock-nav-mail">邮箱</button>
           <button class="dock-item" data-nav="triage" type="button">
             待整理 <span id="cnt-triage" class="dock-badge amber hidden">0</span>
           </button>
@@ -299,6 +300,9 @@
 
     <!-- 主画布 -->
     <main class="folio-container">
+      <!-- 批量导入结果摘要（可收起 / 展开失败清单） -->
+      <div id="import-summary-banner" class="import-summary hidden" role="status" aria-live="polite"></div>
+
       <!-- 视图 A：账本 -->
       <section id="pane-assets" class="view-pane">
         <div id="demo-notice-bar" class="demo-banner hidden">
@@ -332,6 +336,7 @@
             </select>
             <select id="sort-order" class="ghost-select" title="排序方式" aria-label="排序方式">
               <option value="recent">按录入时间</option>
+              <option value="renewal_asc">按下次扣费/到期最近</option>
               <option value="amount_desc">金额从高到低</option>
               <option value="date_desc">日期最近</option>
             </select>
@@ -355,6 +360,9 @@
 
       <!-- 视图 C：统计与试算 -->
       <section id="pane-insights" class="view-pane hidden"></section>
+
+      <!-- 视图 M：邮箱同步 -->
+      <section id="pane-mail" class="view-pane hidden"></section>
 
       <!-- 视图 D：待整理 -->
       <section id="pane-triage" class="view-pane hidden"></section>
@@ -520,7 +528,65 @@
           <button type="button" class="tap-chip active" data-man-cycle="monthly">月付</button>
           <button type="button" class="tap-chip" data-man-cycle="yearly">年付</button>
           <button type="button" class="tap-chip" data-man-cycle="quarterly">季付</button>
-          <button type="button" class="tap-chip" data-man-cycle="one_time">一次性</button>
+          <button type="button" class="tap-chip" data-man-cycle="semi_annual" data-sub-only="1">半年付</button>
+          <button type="button" class="tap-chip" data-man-cycle="biennial" data-sub-only="1">两年付</button>
+          <button type="button" class="tap-chip" data-man-cycle="weekly">周付</button>
+          <button type="button" class="tap-chip" data-man-cycle="custom" data-sub-only="1">自定义</button>
+          <button type="button" class="tap-chip" data-man-cycle="one_time" data-nonsub-only="1">一次性</button>
+        </div>
+
+        <div id="man-custom-cadence" class="custom-cadence-row hidden">
+          <span class="chip-strip-lbl">自定义节奏：每</span>
+          <input id="man-cadence-count" type="number" min="1" max="365" value="2" class="cadence-num-input" aria-label="自定义周期间隔数">
+          <select id="man-cadence-unit" class="cadence-unit-select" aria-label="自定义周期单位">
+            <option value="month" selected>个月</option>
+            <option value="year">年</option>
+            <option value="week">周</option>
+            <option value="day">天</option>
+          </select>
+          <span class="chip-strip-lbl">扣费一次</span>
+        </div>
+
+        <div id="man-sub-controls" class="sub-inline-bar">
+          <div class="sub-renew-group">
+            <span class="chip-strip-lbl">续费方式</span>
+            <div class="seg-pill compact" role="radiogroup" aria-label="续费方式">
+              <button type="button" class="seg-btn active" data-man-autorenew="1">自动续费</button>
+              <button type="button" class="seg-btn" data-man-autorenew="0">到期不续</button>
+            </div>
+          </div>
+          <label class="promo-toggle-pill">
+            <input id="man-promo-toggle" type="checkbox">
+            <span>限时优惠 / 试用期？</span>
+          </label>
+        </div>
+
+        <div id="man-promo-panel" class="tinted-box promo-box hidden">
+          <div class="promo-head-row">
+            <div class="seg-pill compact" role="radiogroup" aria-label="优惠阶段类型">
+              <button type="button" class="seg-btn active" data-man-promo-kind="promo">低价促销</button>
+              <button type="button" class="seg-btn" data-man-promo-kind="trial">免费试用</button>
+            </div>
+            <div class="seg-pill compact" role="radiogroup" aria-label="优惠持续方式">
+              <button type="button" class="seg-btn active" data-man-promo-dur="cycles">按期数</button>
+              <button type="button" class="seg-btn" data-man-promo-dur="date">按截止日</button>
+            </div>
+          </div>
+          <div class="grid-2">
+            <label id="man-promo-cycles-wrap" class="field">
+              <span>低价维持期数</span>
+              <input id="man-promo-cycles" type="number" min="1" max="60" value="3" placeholder="如 3">
+            </label>
+            <label id="man-promo-end-wrap" class="field hidden">
+              <span>优惠 / 试用截止日期</span>
+              <input id="man-promo-end-date" type="date">
+            </label>
+            <label class="field">
+              <span>恢复后原价（每期）*</span>
+              <input id="man-promo-regular" type="text" inputmode="decimal" placeholder="如 45.00">
+            </label>
+          </div>
+          <div id="man-promo-preview" class="promo-preview-line"></div>
         </div>
 
         <div id="man-panel-license" class="tinted-box hidden">
@@ -579,12 +645,36 @@
           <label class="field">
             <span>购买 / 账单日期</span>
             <input id="man-bill-date" type="date">
+            <div id="man-next-preview" class="field-hint"></div>
           </label>
           <label class="field">
             <span>备注（可选）</span>
             <input id="man-notes" type="text" placeholder="如 自动续费提醒、垫付报销说明">
           </label>
         </div>
+
+        <details id="man-adv-details" class="sub-advanced">
+          <summary>
+            <span>更多订阅选项（个人分摊 / 锁定期 / 指定下次扣费日）</span>
+            <span id="man-adv-summary" class="sub-adv-val">默认全额</span>
+          </summary>
+          <div class="sub-adv-body">
+            <div class="grid-3">
+              <label class="field">
+                <span>个人分摊比例 (%)</span>
+                <input id="man-share-pct" type="number" min="1" max="100" step="1" value="100" placeholder="100">
+              </label>
+              <label class="field">
+                <span>锁定期截止（可选）</span>
+                <input id="man-commit-end" type="date">
+              </label>
+              <label class="field">
+                <span>指定下次扣费日（可选）</span>
+                <input id="man-next-bill-date" type="date">
+              </label>
+            </div>
+          </div>
+        </details>
 
         <div class="modal-foot">
           <button id="btn-cancel-manual" class="btn btn-ghost btn-sm" type="button">取消</button>
@@ -632,7 +722,7 @@
         <button class="seg-btn dtab" data-dtab="edit" type="button">编辑</button>
         <button class="seg-btn dtab" data-dtab="evidence" type="button">原件</button>
         <button class="seg-btn dtab hidden" id="dtab-csv-btn" data-dtab="csv" type="button">流水</button>
-        <button class="seg-btn dtab" data-dtab="history" type="button">记录</button>
+        <button class="seg-btn dtab" data-dtab="history" type="button">修订历史</button>
         <button class="seg-btn dtab" data-dtab="redact" type="button">脱敏</button>
       </div>
     </div>
@@ -683,10 +773,25 @@
                 <option value="monthly">按月续费（月付）</option>
                 <option value="yearly">按年续费（年付）</option>
                 <option value="quarterly">按季续费（季付）</option>
+                <option value="semi_annual">按半年续费（半年付）</option>
+                <option value="biennial">按两年续费（两年付）</option>
                 <option value="weekly">按周续费（周付）</option>
+                <option value="custom">自定义周期…</option>
                 <option value="one_time">一次性买断 / 单次购买</option>
               </select>
             </label>
+          </div>
+
+          <div id="ed-custom-cadence" class="custom-cadence-row hidden">
+            <span class="chip-strip-lbl">自定义节奏：每</span>
+            <input id="ed-cadence-count" type="number" min="1" max="365" value="2" class="cadence-num-input" aria-label="自定义周期间隔数">
+            <select id="ed-cadence-unit" class="cadence-unit-select" aria-label="自定义周期单位">
+              <option value="month" selected>个月</option>
+              <option value="year">年</option>
+              <option value="week">周</option>
+              <option value="day">天</option>
+            </select>
+            <span class="chip-strip-lbl">扣费一次</span>
           </div>
 
           <div class="grid-2">
@@ -758,16 +863,90 @@
             </label>
           </div>
 
-          <div id="ed-period-row" class="grid-2">
-            <label class="field">
-              <span>服务周期开始</span>
-              <input id="ed-period-start" type="date">
-            </label>
-            <label class="field">
-              <span>服务周期结束</span>
-              <input id="ed-period-end" type="date">
-            </label>
+          <div id="ed-panel-subscription" class="tinted-box sub-plan-box hidden">
+            <div class="sub-plan-box-head">
+              <span class="sub-plan-box-title">订阅计划与阶段定价</span>
+              <span id="ed-sub-sync-note" class="sub-plan-box-hint">修改商家、套餐、周期与状态会自动同步到该订阅，不拆分往期账单</span>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>订阅状态</span>
+                <select id="ed-sub-status">
+                  <option value="active">在订（正常续费）</option>
+                  <option value="trial">试用中</option>
+                  <option value="cancel_at_period_end">已取消续费（本期仍可用）</option>
+                  <option value="paused">已暂停</option>
+                  <option value="cancelled">已停用</option>
+                  <option value="unconfirmed">待核实</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>续费方式</span>
+                <select id="ed-auto-renew">
+                  <option value="1">自动续费</option>
+                  <option value="0">到期不续</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>下次扣费日（留空自动推算）</span>
+                <input id="ed-next-bill-date" type="date">
+                <div id="ed-next-bill-hint" class="field-hint"></div>
+              </label>
+              <label id="ed-cancel-date-wrap" class="field hidden">
+                <span>取消生效 / 可用至</span>
+                <input id="ed-cancel-date" type="date">
+              </label>
+              <label id="ed-share-wrap" class="field">
+                <span>个人分摊比例 (%)</span>
+                <input id="ed-share-pct" type="number" min="1" max="100" step="1" value="100">
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>锁定期 / 合约截止（可选）</span>
+                <input id="ed-commit-end" type="date">
+              </label>
+              <label class="check-row" style="align-self:end;padding-bottom:8px">
+                <input id="ed-is-addon" type="checkbox">
+                <span>此账单为加购 / 按天折算（不影响订阅基准价）</span>
+              </label>
+            </div>
+
+            <div class="ed-phases-section">
+              <div class="ed-phases-head">
+                <span class="ed-phases-title">阶段价格（优惠期 / 试用期 / 恢复原价）</span>
+                <button type="button" id="btn-ed-add-phase" class="btn btn-soft btn-xs">+ 添加优惠 / 试用阶段</button>
+              </div>
+              <div id="ed-phases-list" class="stack-8"></div>
+              <div id="ed-phases-preview" class="promo-preview-line hidden"></div>
+            </div>
           </div>
+
+          <details id="ed-period-details" class="sub-advanced">
+            <summary>
+              <span>单张发票覆盖期（选填，核对原件用）</span>
+              <span id="ed-period-summary" class="sub-adv-val">未填写</span>
+            </summary>
+            <div class="sub-adv-body">
+              <p class="period-helper-text">仅用于核对这张发票/收据实际覆盖的服务起止日期；普通按月自动续费留空即可，系统会自动推算下次扣费日。</p>
+              <div id="ed-period-row" class="grid-2">
+                <label class="field">
+                  <span>服务周期开始</span>
+                  <input id="ed-period-start" type="date">
+                </label>
+                <label class="field">
+                  <span>服务周期结束</span>
+                  <input id="ed-period-end" type="date">
+                </label>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-ed-auto-period" class="btn btn-soft btn-xs">按周期自动推算结束日</button>
+                <button type="button" id="btn-ed-clear-period" class="btn btn-ghost btn-xs hidden">清空覆盖期</button>
+              </div>
+            </div>
+          </details>
 
           <label class="field">
             <span>备注</span>
@@ -795,6 +974,7 @@
         <div class="btn-row" style="margin-bottom:12px">
           <button id="btn-download-raw" class="btn btn-soft btn-sm" type="button">下载原件</button>
           <button id="btn-toggle-text-view" class="btn btn-ghost btn-sm" type="button">查看纯文本</button>
+          <button id="btn-reextract-source" class="btn btn-ghost btn-sm" type="button" title="按当前最新解析规则重新识别原件，不覆盖人工修改">重新识别</button>
         </div>
         <div id="evidence-preview-box" class="preview-frame"></div>
         <pre id="evidence-text-box" class="code-sheet hidden"></pre>
@@ -802,8 +982,10 @@
       </div>
 
       <div id="dpane-csv" class="dpane hidden">
+        <div id="csv-drawer-trunc-banner" class="warning-note hidden" style="margin-bottom:10px"></div>
         <div class="csv-bar">
-          <input id="csv-search" class="clean-input" type="search" placeholder="筛选商户、商品说明或日期…">
+          <input id="csv-search" class="clean-input" type="search" placeholder="筛选商户、商品说明、分类或日期…">
+          <select id="csv-drawer-currency" class="ghost-select hidden" title="为未标注币种的流水选择默认币种" aria-label="未标注币种流水的默认币种"></select>
           <label class="check-row compact">
             <input id="chk-csv-expense-only" type="checkbox" checked>
             <span>仅看支出</span>
@@ -835,6 +1017,63 @@
       </div>
     </div>
   </aside>
+
+  <!-- 本地汇率与单币种估算设置弹窗 -->
+  <div id="modal-fx" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="fx-modal-title">
+    <div class="modal-sheet modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="fx-modal-title">主币种与本地汇率设置</h3>
+          <p id="fx-modal-sub" class="modal-sub">离线参考汇率随账本保存 · 不联网 · 不改动原件币种</p>
+        </div>
+        <button id="btn-close-fx" class="close-btn" type="button" aria-label="关闭汇率设置">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <form id="form-fx-settings" class="form-stack">
+        <label class="field">
+          <span>主统计币种</span>
+          <select id="fx-target-select"></select>
+        </label>
+
+        <div id="fx-rates-section" class="stack-12">
+          <div class="fx-section-head">
+            <span id="fx-base-caption" class="fx-base-caption">1 单位外币约合目标币种（静态本地参考汇率）</span>
+            <span id="fx-custom-badge" class="micro-pill slate">本地参考汇率</span>
+          </div>
+          <div id="fx-rates-grid" class="fx-rates-grid"></div>
+        </div>
+
+        <div id="fx-error" class="form-error hidden"></div>
+
+        <div class="modal-foot fx-modal-foot">
+          <button id="btn-fx-reset" class="btn btn-soft btn-sm" type="button">恢复参考汇率</button>
+          <div class="btn-row">
+            <button id="btn-cancel-fx" class="btn btn-ghost btn-sm" type="button">取消</button>
+            <button id="btn-save-fx" class="btn btn-ink btn-sm" type="submit">保存设置</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 原件图片点击放大灯箱 -->
+  <div id="modal-lightbox" class="lightbox-backdrop hidden" role="dialog" aria-modal="true" aria-label="原件图片大图预览">
+    <div class="lightbox-bar">
+      <div class="lightbox-title" id="lightbox-title">原件预览</div>
+      <div class="btn-row">
+        <button id="btn-lightbox-zoom" class="btn btn-soft btn-sm" type="button">原始尺寸</button>
+        <button id="btn-lightbox-dl" class="btn btn-soft btn-sm" type="button">下载原件</button>
+        <button id="btn-lightbox-close" class="close-btn lightbox-close" type="button" aria-label="关闭大图预览">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="lightbox-stage" class="lightbox-stage">
+      <img id="lightbox-img" src="" alt="原件放大预览">
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>
