@@ -11,6 +11,8 @@
 //! This file does not compare the handle's device and inode; `parent_fd_sync`
 //! does that while the process is stopped before the sync.
 
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

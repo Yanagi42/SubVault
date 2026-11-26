@@ -13,6 +13,8 @@
 //! checkpoint-write error below is EACCES on that write, not an fsync failure.
 //! The inject tests are a witness after sync has already returned Ok.
 
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};

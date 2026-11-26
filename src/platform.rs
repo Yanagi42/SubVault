@@ -773,25 +773,26 @@ mod windows {
     }
 
     fn is_unc_wide(wide: &[u16]) -> bool {
-        // Plain UNC: `\\server\...` (not `\\?\` and not `\\.\`)
+        let is_sep = |u: u16| u == b'\\' as u16 || u == b'/' as u16;
+        // Plain UNC: `\\server\...` or `//server/...` (not `\\?\` and not `\\.\`)
         if wide.len() >= 3
-            && wide[0] == b'\\' as u16
-            && wide[1] == b'\\' as u16
+            && is_sep(wide[0])
+            && is_sep(wide[1])
             && wide[2] != b'?' as u16
             && wide[2] != b'.' as u16
         {
             return true;
         }
-        // Verbatim UNC: `\\?\UNC\...` (case-insensitive)
+        // Verbatim UNC: `\\?\UNC\...` or `//?/UNC/...` (case-insensitive)
         if wide.len() >= 8
-            && wide[0] == b'\\' as u16
-            && wide[1] == b'\\' as u16
+            && is_sep(wide[0])
+            && is_sep(wide[1])
             && wide[2] == b'?' as u16
-            && wide[3] == b'\\' as u16
+            && is_sep(wide[3])
             && (wide[4] == b'U' as u16 || wide[4] == b'u' as u16)
             && (wide[5] == b'N' as u16 || wide[5] == b'n' as u16)
             && (wide[6] == b'C' as u16 || wide[6] == b'c' as u16)
-            && wide[7] == b'\\' as u16
+            && is_sep(wide[7])
         {
             return true;
         }
@@ -1302,6 +1303,13 @@ mod windows {
             assert!(network_filesystem(
                 filesystem_magic(Path::new(r"\\?\UNC\127.0.0.1\share\vault"))
                     .expect("verbatim unc magic")
+            ));
+            assert!(network_filesystem(
+                filesystem_magic(Path::new("//127.0.0.1/share/vault")).expect("slash unc magic")
+            ));
+            assert!(network_filesystem(
+                filesystem_magic(Path::new("//?/UNC/127.0.0.1/share/vault"))
+                    .expect("slash verbatim unc magic")
             ));
             let local = std::env::temp_dir();
             assert!(!network_filesystem(

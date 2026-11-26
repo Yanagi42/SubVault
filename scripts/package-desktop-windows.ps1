@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $DesktopManifest = Join-Path $Root "desktop\Cargo.toml"
-$TargetDir = Join-Path $Root "target"
+$TargetDir = Join-Path $Root "desktop\target"
 $DistDir = Join-Path $Root "dist"
 
 $GitSha = $env:SUBVAULT_GIT_SHA

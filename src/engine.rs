@@ -1887,9 +1887,14 @@ pub(crate) fn read_workspace_data(
         })
         .collect();
 
-    let facts = match decide::read_facts(&conn, version, None, None, &cipher, protection) {
-        Ok((_, body)) => body["facts"].as_array().cloned().unwrap_or_default(),
-        Err(_) => Vec::new(),
+    let facts = if version >= 3 {
+        let (_, body) = decide::read_facts(&conn, version, None, None, &cipher, protection)?;
+        body["facts"].as_array().cloned().unwrap_or_default()
+    } else {
+        match decide::read_facts(&conn, version, None, None, &cipher, protection) {
+            Ok((_, body)) => body["facts"].as_array().cloned().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
     };
 
     // Latest static extraction run (excluding `subvault-manual`) per source_id & source_version_id
@@ -7729,6 +7734,7 @@ pub fn sync_mail_cli(req: SyncMailCliRequest) -> Report {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_mail_cli_single_account(
     vault: &Path,
     auth: &AuthInput,
@@ -8411,17 +8417,15 @@ pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, 
         .map_err(|err| unseen_db(err, "sync_sub_annotations"))?;
     let existing_subs = store::list_subscriptions_with_cipher(&session.conn, &session.cipher)
         .map_err(|err| unseen_db(err, "sync_sub_list"))?;
-    let facts = match decide::read_facts(
+    let (_, facts_body) = decide::read_facts(
         &session.conn,
         6,
         None,
         None,
         &session.cipher,
         session.protection,
-    ) {
-        Ok((_, body)) => body["facts"].as_array().cloned().unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
+    )?;
+    let facts = facts_body["facts"].as_array().cloned().unwrap_or_default();
 
     let media_by_src: std::collections::BTreeMap<&str, &str> = sources
         .iter()

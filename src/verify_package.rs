@@ -498,11 +498,23 @@ fn scan_tree(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<(), 
 }
 
 fn safe_rel_path(path: &str) -> bool {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.contains(':')
+    {
         return false;
     }
-    path.split('/')
+    if !path
+        .split('/')
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    {
+        return false;
+    }
+    Path::new(path)
+        .components()
+        .all(|comp| matches!(comp, std::path::Component::Normal(_)))
 }
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -660,4 +672,22 @@ fn parse_csv(text: &str) -> Option<Vec<Vec<String>>> {
         rows.push(row);
     }
     Some(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_rel_path;
+
+    #[test]
+    fn safe_rel_path_rejects_drive_letters_ads_and_traversal() {
+        assert!(safe_rel_path("originals/obj_0123456789abcdef"));
+        assert!(safe_rel_path("records.json"));
+        assert!(!safe_rel_path(""));
+        assert!(!safe_rel_path("/etc/passwd"));
+        assert!(!safe_rel_path("C:/Windows/win.ini"));
+        assert!(!safe_rel_path("c:foo.txt"));
+        assert!(!safe_rel_path("records.json:ads"));
+        assert!(!safe_rel_path("originals/../records.json"));
+        assert!(!safe_rel_path(r"originals\obj_1"));
+    }
 }

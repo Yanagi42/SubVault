@@ -1704,6 +1704,73 @@ fn api_manual_entry(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     };
     let should_create_subscription = asset_kind == "subscription"
         && (is_recurring_input || body.get("cadence_unit").is_some());
+    if should_create_subscription {
+        if !crate::subscriptions::is_valid_cadence_unit(&sub_cadence_unit.to_ascii_lowercase()) {
+            return HttpResponse::error(400, "bad_cadence_unit", "计费周期单位无效");
+        }
+        if !(1..=120).contains(&sub_cadence_count) {
+            return HttpResponse::error(400, "bad_cadence_count", "计费周期数须在 1 到 120 之间");
+        }
+        if !crate::subscriptions::is_valid_lifecycle_status(
+            &sub_lifecycle_status.to_ascii_lowercase(),
+        ) {
+            return HttpResponse::error(400, "bad_lifecycle_status", "订阅状态选项无效");
+        }
+        if !sub_share_ratio.is_finite() || sub_share_ratio <= 0.0 || sub_share_ratio > 1.0 {
+            return HttpResponse::error(
+                400,
+                "bad_personal_share_ratio",
+                "个人分摊比例须在 (0, 1] 之间",
+            );
+        }
+        for (opt_date, code) in [
+            (&sub_next_billing, "bad_next_billing_date"),
+            (&sub_cancel_effective, "bad_cancel_effective_date"),
+            (&sub_commitment_end, "bad_commitment_end_date"),
+        ] {
+            if let Some(d) = opt_date.as_deref() {
+                if crate::subscriptions::parse_iso_days(d).is_none() {
+                    return HttpResponse::error(400, code, "日期格式无效，请使用 YYYY-MM-DD");
+                }
+            }
+        }
+        if let Some(ref ps) = incoming_phases {
+            for p in ps {
+                if !crate::subscriptions::is_valid_phase_kind(&p.phase_kind.trim().to_ascii_lowercase()) {
+                    return HttpResponse::error(400, "bad_phase_kind", "价格阶段类型无效");
+                }
+                match crate::subscriptions::amount_to_cents(&p.amount_text) {
+                    Some(c) if c >= 0 => {}
+                    _ => return HttpResponse::error(400, "bad_amount", "价格阶段金额格式无效"),
+                }
+                if let Some(cur) = p.currency.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if cur.len() != 3 || !cur.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        return HttpResponse::error(400, "bad_currency", "价格阶段币种代码无效");
+                    }
+                }
+                if let Some(d) = p.cycle_count {
+                    if !(1..=600).contains(&d) {
+                        return HttpResponse::error(
+                            400,
+                            "bad_duration_cycles",
+                            "价格阶段期数须在 1 到 600 之间",
+                        );
+                    }
+                }
+                for d_opt in [p.starts_on.as_deref(), p.ends_on.as_deref()] {
+                    if let Some(d) = d_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                        if crate::subscriptions::parse_iso_days(d).is_none() {
+                            return HttpResponse::error(
+                                400,
+                                "bad_phase_date",
+                                "价格阶段日期格式无效，请使用 YYYY-MM-DD",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let today_days = resolve_today_days(Some(req), Some(&body));
 
     with_active(state, |active| {
@@ -2235,6 +2302,9 @@ fn api_vault_init(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     }
 
     let vault_path = PathBuf::from(path_str);
+    if let Some(resp) = reject_if_network_filesystem(&vault_path) {
+        return resp;
+    }
     if vault_path.exists() {
         return HttpResponse::error(
             409,
@@ -5351,6 +5421,38 @@ fn build_excel_csv_bytes(active: &ActiveVault) -> Result<Vec<u8>, HttpResponse> 
     Ok(out.into_bytes())
 }
 
+fn reject_if_network_filesystem(path: &Path) -> Option<HttpResponse> {
+    if let Ok(magic) = crate::fsutil::filesystem_magic(path) {
+        if crate::fsutil::network_filesystem(magic) {
+            return Some(HttpResponse::error(
+                400,
+                "network_filesystem",
+                "不支持在网络共享盘上直接创建或导出账本，请先选择本机磁盘",
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if ancestor.exists() {
+            if let Ok(magic) = crate::fsutil::filesystem_magic(ancestor) {
+                if crate::fsutil::network_filesystem(magic) {
+                    return Some(HttpResponse::error(
+                        400,
+                        "network_filesystem",
+                        "不支持在网络共享盘上直接创建或导出账本，请先选择本机磁盘",
+                    ));
+                }
+            }
+            break;
+        }
+        cur = ancestor.parent();
+    }
+    None
+}
+
 fn lexical_normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -5430,6 +5532,9 @@ fn api_export_package(req: &HttpRequest, state: &ServerState) -> HttpResponse {
                 "output_inside_vault",
                 "导出位置不能放在账本文件夹内部，请选其他目录",
             );
+        }
+        if let Some(resp) = reject_if_network_filesystem(&out_dir) {
+            return resp;
         }
         if let Some(parent) = out_dir.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {

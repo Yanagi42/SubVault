@@ -877,10 +877,33 @@
           }
         }
         if (previewLoadSeqs.get(container) !== seq) return;
+        const sanitizePreviewHtml = (rawHtml) => {
+          const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'";
+          try {
+            const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+            doc.querySelectorAll('script, iframe, object, embed, base, meta[http-equiv="refresh" i], meta[http-equiv="content-security-policy" i]').forEach((el) => el.remove());
+            doc.querySelectorAll("a[href], area[href]").forEach((el) => {
+              const href = el.getAttribute("href");
+              if (href !== null) el.setAttribute("data-href", href);
+              el.removeAttribute("href");
+            });
+            doc.querySelectorAll("form[action]").forEach((el) => el.removeAttribute("action"));
+            const head = doc.head || doc.documentElement?.insertBefore(doc.createElement("head"), doc.documentElement.firstChild);
+            if (head) {
+              const meta = doc.createElement("meta");
+              meta.setAttribute("http-equiv", "Content-Security-Policy");
+              meta.setAttribute("content", csp);
+              head.insertBefore(meta, head.firstChild);
+            }
+            return doc.documentElement ? `<!doctype html>\n${doc.documentElement.outerHTML}` : "";
+          } catch (_) {
+            return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body><pre>${esc(rawHtml)}</pre></body></html>`;
+          }
+        };
         const iframe = document.createElement("iframe");
         iframe.setAttribute("sandbox", "");
         iframe.title = isEmail ? "邮件 HTML 原件" : "静态 HTML 原件";
-        iframe.srcdoc = htmlText;
+        iframe.srcdoc = sanitizePreviewHtml(htmlText);
         container.innerHTML = "";
         container.appendChild(iframe);
       } else if (isEmail) {
@@ -3958,15 +3981,30 @@
         continue;
       }
 
-      // 周期自动续费：从 startAnchor 步进找出所有落在本月的预计扣费日
-      let cursor = startAnchor;
+      // 周期自动续费：优先基于原始 anchor_date 步进（避免 1/31→2/28→3/28 月末漂移），再过滤 >= startAnchor 落在本月的预计扣费日
+      const hasValidSeriesAnchor = !sub.next_billing_date_override
+        && sub.anchor_date
+        && /^\d{4}-\d{2}-\d{2}$/.test(sub.anchor_date)
+        && sub.anchor_date <= startAnchor;
+      let seriesAnchor = hasValidSeriesAnchor ? sub.anchor_date : startAnchor;
+      let cursor = seriesAnchor;
       let step = 0;
       const maxSteps = spec.unit === "day" ? 900 : 240;
       // 若 startAnchor 晚于本月，直接跳过
-      if (cursor > monthEndIso) continue;
-      while (cursor < monthStartIso && step < maxSteps) {
+      if (startAnchor > monthEndIso) continue;
+      const floorIso = startAnchor > monthStartIso ? startAnchor : monthStartIso;
+      while (cursor < floorIso && step < maxSteps) {
         step += 1;
-        cursor = shiftCadence(startAnchor, spec.unit, spec.count, step);
+        cursor = shiftCadence(seriesAnchor, spec.unit, spec.count, step);
+      }
+      if (cursor < floorIso && seriesAnchor !== startAnchor) {
+        seriesAnchor = startAnchor;
+        cursor = startAnchor;
+        step = 0;
+        while (cursor < floorIso && step < maxSteps) {
+          step += 1;
+          cursor = shiftCadence(seriesAnchor, spec.unit, spec.count, step);
+        }
       }
       while (cursor >= monthStartIso && cursor <= monthEndIso && step < maxSteps) {
         if (sub.cancel_effective_date && cursor > sub.cancel_effective_date) break;
@@ -4009,7 +4047,7 @@
           }
         }
         step += 1;
-        cursor = shiftCadence(startAnchor, spec.unit, spec.count, step);
+        cursor = shiftCadence(seriesAnchor, spec.unit, spec.count, step);
       }
     }
 

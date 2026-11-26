@@ -46,7 +46,7 @@ pub fn is_command_id(value: &str) -> bool {
 }
 
 pub fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -88,5 +88,19 @@ pub fn canonical_object_relpath(object_id: &str) -> Option<String> {
         Some(format!("objects/{object_id}"))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_windows_reserved_name;
+
+    #[test]
+    fn windows_reserved_names_catch_trailing_spaces_before_extension() {
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("con.txt"));
+        assert!(is_windows_reserved_name("CON .foo.pdf"));
+        assert!(is_windows_reserved_name("nul   .json"));
+        assert!(!is_windows_reserved_name("console.pdf"));
     }
 }

@@ -1606,10 +1606,12 @@ impl ImapClient {
                     self.flush_stream()?;
 
                     // Wait for server continuation (`+ ...`), buffering any untagged lines.
-                    loop {
+                    let mut got_continuation = false;
+                    for _ in 0..MAX_IMAP_UNREAD_RESPONSES {
                         let line = self.read_logical_line()?;
                         let text = line.first_text();
                         if text.starts_with('+') {
+                            got_continuation = true;
                             break;
                         }
                         if let Some(resp) = try_parse_tagged_completion(&tag, text, &mut untagged) {
@@ -1618,6 +1620,13 @@ impl ImapClient {
                         if untagged.len() < MAX_IMAP_UNREAD_RESPONSES {
                             untagged.push(line);
                         }
+                    }
+                    if !got_continuation {
+                        self.stream_corrupted = true;
+                        return Err(MailError::new(
+                            "mail_protocol_error",
+                            "IMAP 服务器未返回字面量续传响应（+），已超过安全响应行数上限。",
+                        ));
                     }
                     self.write_all_bytes(bytes)?;
                 }
@@ -1965,8 +1974,11 @@ pub(crate) fn decode_modified_utf7(input: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] != b'&' {
-            out.push(bytes[i] as char);
-            i += 1;
+            let seg_start = i;
+            while i < bytes.len() && bytes[i] != b'&' {
+                i += 1;
+            }
+            out.push_str(&input[seg_start..i]);
             continue;
         }
         // `&-` represents a literal `&`.
@@ -2123,10 +2135,10 @@ fn tokenize_text_segment(s: &str, out: &mut Vec<Token>) {
         }
         if b == b'"' {
             i += 1;
-            let mut val = String::new();
+            let mut raw = Vec::new();
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    val.push(bytes[i + 1] as char);
+                    raw.push(bytes[i + 1]);
                     i += 2;
                     continue;
                 }
@@ -2134,10 +2146,10 @@ fn tokenize_text_segment(s: &str, out: &mut Vec<Token>) {
                     i += 1;
                     break;
                 }
-                val.push(bytes[i] as char);
+                raw.push(bytes[i]);
                 i += 1;
             }
-            out.push(Token::Quoted(val));
+            out.push(Token::Quoted(String::from_utf8_lossy(&raw).into_owned()));
             continue;
         }
 
@@ -2345,7 +2357,10 @@ fn parse_search_uids(untagged: &[ImapLine]) -> Vec<u32> {
             continue;
         };
         let rest = after_star.trim_start();
-        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("SEARCH") {
+        if rest
+            .get(..6)
+            .is_some_and(|kw| kw.eq_ignore_ascii_case("SEARCH"))
+        {
             let after_kw = &rest[6..];
             if !after_kw.is_empty() && !after_kw.starts_with(' ') {
                 continue;
@@ -2372,7 +2387,10 @@ fn find_fetch_list_offset(first_line: &str) -> Option<usize> {
         return None;
     }
     let after_ws = after_num.trim_start();
-    if after_ws.len() < 5 || !after_ws[..5].eq_ignore_ascii_case("FETCH") {
+    if !after_ws
+        .get(..5)
+        .is_some_and(|kw| kw.eq_ignore_ascii_case("FETCH"))
+    {
         return None;
     }
     let after_fetch = &after_ws[5..];
@@ -2717,10 +2735,8 @@ fn month_abbr(month: u32) -> &'static str {
 }
 
 fn parse_month_abbr(s: &str) -> Option<u32> {
-    if s.len() < 3 {
-        return None;
-    }
-    match s[..3].to_ascii_lowercase().as_str() {
+    let prefix = s.get(..3)?;
+    match prefix.to_ascii_lowercase().as_str() {
         "jan" => Some(1),
         "feb" => Some(2),
         "mar" => Some(3),
@@ -3700,5 +3716,23 @@ mod tests {
         let err = test_connection_and_list(&cfg).expect_err("auth must fail");
         assert_eq!(err.code, "mail_auth_failed");
         assert!(err.message.contains("应用专用密码"));
+    }
+
+    #[test]
+    fn imap_utf8_parsers_preserve_non_ascii_and_do_not_panic() {
+        assert_eq!(decode_modified_utf7("账单/INBOX"), "账单/INBOX");
+        assert_eq!(decode_modified_utf7("账单&-发票"), "账单&发票");
+        assert_eq!(parse_month_abbr("août"), None);
+        assert_eq!(parse_month_abbr("1月"), None);
+        assert_eq!(parse_month_abbr("August"), Some(8));
+        assert_eq!(find_fetch_list_offset("* 1 账单 FETCH ()"), None);
+        let non_ascii_line = ImapLine {
+            segments: vec!["* 账单SEARCH 1 2".to_string()],
+            literals: Vec::new(),
+        };
+        assert!(parse_search_uids(&[non_ascii_line]).is_empty());
+        let mut tokens = Vec::new();
+        tokenize_text_segment(r#""账单发票.pdf""#, &mut tokens);
+        assert!(matches!(tokens.as_slice(), [Token::Quoted(s)] if s == "账单发票.pdf"));
     }
 }

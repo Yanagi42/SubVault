@@ -55,8 +55,11 @@ Core commands:
   app               Launch the local loopback workbench UI (127.0.0.1)
   init              Create a new vault (Format 6 for real encrypted/os-disk vaults)
   open / verify     Inspect and cryptographically verify vault integrity
-  pdf / html / csv  Ingest and extract bills, invoices, or bank/Alipay/WeChat CSVs
+  pdf / html / csv / xlsx  Ingest and extract bills, invoices, or bank/Alipay/WeChat exports
   import / read     Store or extract arbitrary original files (e.g., screenshots)
+  reextract         Re-run static extraction rules on stored sources
+  mail-accounts     Manage read-only IMAP mailbox sync configurations
+  sync-mail         Pull matching bill emails from configured IMAP accounts
   annotate          Attach vendor, plan, cycle, warranty, or reimbursement metadata
   record-fact       Manually record amount or service period facts
   correct / undo    Record auditable human corrections or compensating undos

@@ -396,6 +396,7 @@ fn resolve_phases(
     unit: &str,
     count: i64,
     next_billing_date: Option<&str>,
+    schedule_series: Option<(&str, i64)>,
     today_iso: &str,
 ) -> Vec<ResolvedPhase> {
     let mut sorted = raw_phases.to_vec();
@@ -422,18 +423,22 @@ fn resolve_phases(
         let amount_cents = amount_to_cents(&p.amount_text).unwrap_or(0);
         let remaining_cycles = match (ends_on.as_deref(), next_billing_date) {
             (Some(end), Some(nbd)) if end > today_iso => {
-                // Count scheduled billing events starting from `nbd` that fall strictly before `end`
+                // Count scheduled billing events starting from `nbd` that fall within `[starts_on, end)`
+                let (base_iso, start_step) = schedule_series.unwrap_or((nbd, 0));
                 let mut rem = 0u32;
-                let mut step = 0i64;
-                while step < 600 {
-                    let Some(d) = add_cadence_steps(nbd, unit, count, step) else {
+                let mut offset = 0i64;
+                while offset < 600 {
+                    let Some(d) = add_cadence_steps(base_iso, unit, count, start_step + offset)
+                    else {
                         break;
                     };
                     if d.as_str() >= end {
                         break;
                     }
-                    rem += 1;
-                    step += 1;
+                    if starts_on.as_deref().is_none_or(|s| d.as_str() >= s) {
+                        rem += 1;
+                    }
+                    offset += 1;
                 }
                 Some(rem)
             }
@@ -505,15 +510,15 @@ pub fn evaluate_subscription(
 
     // Compute next_billing_date (Day-0 & month-end safe)
     let mut is_stale = false;
-    let (next_billing_date, days_until_next, cycle_progress_pct) =
+    let (next_billing_date, days_until_next, cycle_progress_pct, schedule_series) =
         if matches!(sub.lifecycle_status.as_str(), "cancelled" | "paused") {
-            (None, None, None)
-        } else if let Some(ref ov) = sub
+            (None, None, None, None)
+        } else if let Some(ov) = sub
             .next_billing_date_override
             .as_deref()
             .filter(|s| parse_iso_days(s).is_some())
         {
-            let mut date = (*ov).to_string();
+            let mut date = ov.to_string();
             let mut steps = 0i64;
             while date < today_iso && steps < 600 {
                 steps += 1;
@@ -527,11 +532,17 @@ pub fn evaluate_subscription(
             }
             let d_next = parse_iso_days(&date).unwrap_or(today_days);
             let days_left = d_next - today_days;
-            let prev_iso = add_cadence_steps(&date, unit, count, -1).unwrap_or_else(|| date.clone());
+            let prev_iso = add_cadence_steps(ov, unit, count, steps - 1)
+                .unwrap_or_else(|| date.clone());
             let prev_days = parse_iso_days(&prev_iso).unwrap_or(d_next - 30);
             let span = (d_next - prev_days).max(1);
             let pct = (((span - days_left) * 100) / span).clamp(0, 100);
-            (Some(date), Some(days_left), Some(pct))
+            (
+                Some(date),
+                Some(days_left),
+                Some(pct),
+                Some((ov.to_string(), steps)),
+            )
         } else if let Some(link) = latest_regular_link.filter(|l| {
             l.period_end
                 .as_deref()
@@ -562,15 +573,21 @@ pub fn evaluate_subscription(
             let days_left = d_next - today_days;
             let prev_iso = if steps == 0 {
                 ps.map(str::to_string)
-                    .or_else(|| add_cadence_steps(&date, unit, count, -1))
+                    .or_else(|| add_cadence_steps(&renewal_anchor, unit, count, -1))
                     .unwrap_or_else(|| date.clone())
             } else {
-                add_cadence_steps(&date, unit, count, -1).unwrap_or_else(|| date.clone())
+                add_cadence_steps(&renewal_anchor, unit, count, steps - 1)
+                    .unwrap_or_else(|| date.clone())
             };
             let prev_days = parse_iso_days(&prev_iso).unwrap_or(d_next - 30);
             let span = (d_next - prev_days).max(1);
             let pct = (((span - days_left) * 100) / span).clamp(0, 100);
-            (Some(date), Some(days_left), Some(pct))
+            (
+                Some(date),
+                Some(days_left),
+                Some(pct),
+                Some((renewal_anchor, steps)),
+            )
         } else if let Some(ref anchor) = effective_anchor {
             // Anchor is bill_date / start date (already paid on anchor when anchor <= today).
             // Fixing Day-0 bug: when anchor == today, next charge is anchor + 1 cycle!
@@ -599,23 +616,31 @@ pub fn evaluate_subscription(
             let prev_iso = if steps == 1 {
                 anchor.clone()
             } else {
-                add_cadence_steps(&date, unit, count, -1).unwrap_or_else(|| anchor.clone())
+                add_cadence_steps(anchor, unit, count, steps - 1)
+                    .unwrap_or_else(|| anchor.clone())
             };
             let prev_days = parse_iso_days(&prev_iso).unwrap_or(d_next - 30);
             let span = (d_next - prev_days).max(1);
             let pct = (((span - days_left) * 100) / span).clamp(0, 100);
-            (Some(date), Some(days_left), Some(pct))
+            (
+                Some(date),
+                Some(days_left),
+                Some(pct),
+                Some((anchor.clone(), steps)),
+            )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
     // Build effective phases (fallback to latest linked bill if no explicit phases saved)
+    let schedule_ref = schedule_series.as_ref().map(|(a, s)| (a.as_str(), *s));
     let mut phases = resolve_phases(
         raw_phases,
         effective_anchor.as_deref(),
         unit,
         count,
         next_billing_date.as_deref(),
+        schedule_ref,
         &today_iso,
     );
     if phases.is_empty() {
@@ -729,14 +754,16 @@ pub fn evaluate_subscription(
                 } else {
                     horizon.as_str()
                 };
-                simulate_forward_cashflow(nbd, cutoff, unit, count, &phases, share)
+                let (base_iso, base_step) = schedule_ref.unwrap_or((nbd, 0));
+                simulate_forward_cashflow(base_iso, base_step, cutoff, unit, count, &phases, share)
             }
             _ => 0,
         }
     } else if let Some(nbd) = next_billing_date.as_deref() {
         let horizon = add_cadence_steps(nbd, "year", 1, 1)
             .unwrap_or_else(|| format_epoch_days(today_days + 365));
-        simulate_forward_cashflow(nbd, &horizon, unit, count, &phases, share)
+        let (base_iso, base_step) = schedule_ref.unwrap_or((nbd, 0));
+        simulate_forward_cashflow(base_iso, base_step, &horizon, unit, count, &phases, share)
     } else {
         yearly_equiv_current_cents
     };
@@ -765,20 +792,22 @@ pub fn evaluate_subscription(
 }
 
 fn simulate_forward_cashflow(
-    start_billing_iso: &str,
+    base_anchor_iso: &str,
+    start_step: i64,
     exclusive_end_iso: &str,
     unit: &str,
     count: i64,
     phases: &[ResolvedPhase],
     share_ratio: f64,
 ) -> i64 {
-    if phases.is_empty() || start_billing_iso >= exclusive_end_iso {
+    if phases.is_empty() {
         return 0;
     }
     let mut total = 0i64;
-    let mut step = 0i64;
-    while step < 400 {
-        let Some(charge_date) = add_cadence_steps(start_billing_iso, unit, count, step) else {
+    let mut offset = 0i64;
+    while offset < 400 {
+        let Some(charge_date) = add_cadence_steps(base_anchor_iso, unit, count, start_step + offset)
+        else {
             break;
         };
         if charge_date.as_str() >= exclusive_end_iso {
@@ -787,7 +816,7 @@ fn simulate_forward_cashflow(
         if let Some(p) = find_phase_for_date(phases, &charge_date) {
             total += scale_by_share(p.amount_cents, share_ratio);
         }
-        step += 1;
+        offset += 1;
     }
     total
 }
@@ -1179,5 +1208,58 @@ mod tests {
         let ev_future = evaluate_subscription(sub, &phases, &[], today);
         assert_eq!(ev_future.next_billing_date.as_deref(), Some("2026-12-05"));
         assert_eq!(ev_future.forward_12m_cents, 1500);
+    }
+
+    #[test]
+    fn month_end_anchor_preserves_day_31_across_february_in_phases_and_cashflow() {
+        let today = parse_iso_days("2026-02-15").unwrap();
+        let sub = mk_sub("2026-01-31", "month", 1);
+        let phases = vec![
+            PricePhaseRow {
+                phase_id: "sph_1".into(),
+                subscription_id: "sub_test1".into(),
+                phase_order: 0,
+                phase_kind: "promo".into(),
+                amount_text: "10.00".into(),
+                currency: "CNY".into(),
+                starts_on: Some("2026-01-31".into()),
+                ends_on: None,
+                cycle_count: Some(2), // Jan 31, Feb 28 -> ends 2026-03-31
+                created_at: 1,
+            },
+            PricePhaseRow {
+                phase_id: "sph_2".into(),
+                subscription_id: "sub_test1".into(),
+                phase_order: 1,
+                phase_kind: "regular".into(),
+                amount_text: "30.00".into(),
+                currency: "CNY".into(),
+                starts_on: None, // 2026-03-31
+                ends_on: Some("2026-05-31".into()), // Mar 31, Apr 30 (2 cycles)
+                cycle_count: None,
+                created_at: 1,
+            },
+            PricePhaseRow {
+                phase_id: "sph_3".into(),
+                subscription_id: "sub_test1".into(),
+                phase_order: 2,
+                phase_kind: "regular".into(),
+                amount_text: "30.00".into(),
+                currency: "CNY".into(),
+                starts_on: Some("2026-05-31".into()),
+                ends_on: None,
+                cycle_count: None,
+                created_at: 1,
+            },
+        ];
+        let ev = evaluate_subscription(sub, &phases, &[], today);
+        assert_eq!(ev.next_billing_date.as_deref(), Some("2026-02-28"));
+        // Promo phase ends 2026-03-31: only Feb 28 remains (Mar 31 does NOT drift to Mar 28!)
+        assert_eq!(ev.phases[0].ends_on.as_deref(), Some("2026-03-31"));
+        assert_eq!(ev.phases[0].remaining_cycles, Some(1));
+        // Second phase starts 2026-03-31, ends 2026-05-31: skips Feb 28 (< starts_on), counts Mar 31 & Apr 30 = 2
+        assert_eq!(ev.phases[1].remaining_cycles, Some(2));
+        // Forward 12m: Feb 28 (10) + 11 regular cycles Mar 31..Jan 31 (11 * 30) = 340.00
+        assert_eq!(ev.forward_12m_cents, 34000);
     }
 }

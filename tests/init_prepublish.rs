@@ -10,6 +10,8 @@
 //! Static row shapes live in `store::checkpoint_contract` and are not rerun here.
 //! Nothing here is a power loss or a failed disk.
 
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

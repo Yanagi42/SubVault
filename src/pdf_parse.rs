@@ -3875,7 +3875,11 @@ fn glyph_name_to_str(name: &str) -> Option<String> {
         }
     }
     if let Some(hex) = name.strip_prefix("uni") {
-        if hex.len() >= 4 && hex.len().is_multiple_of(4) && hex.len() <= 32 {
+        if hex.len() >= 4
+            && hex.len().is_multiple_of(4)
+            && hex.len() <= 32
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             let mut units = Vec::with_capacity(hex.len() / 4);
             let mut ok = true;
             for i in (0..hex.len()).step_by(4) {
@@ -6971,5 +6975,12 @@ ET\n";
         let dag_pdf = build_pdf_from_objects(&objs, "");
         let (pages_dag, _) = extract_pages_with_meta(&dag_pdf).expect("bounded dag");
         assert!(!pages_dag[0].1.is_empty());
+    }
+
+    #[test]
+    fn glyph_name_to_str_handles_non_ascii_uni_names_without_panicking() {
+        assert_eq!(glyph_name_to_str("uni0041").as_deref(), Some("A"));
+        assert_eq!(glyph_name_to_str("uni00éA"), None);
+        assert_eq!(glyph_name_to_str("uni中文12"), None);
     }
 }

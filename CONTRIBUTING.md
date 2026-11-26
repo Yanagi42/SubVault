@@ -37,7 +37,7 @@ node --check app/app.js && node scripts/test-web.mjs
 python synthetic/generate_corpus.py --check
 cargo fmt --check
 cargo clippy --lib --bins --locked -- -D warnings
-cargo test --locked --lib --test windows_native --test format6_crypto --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+cargo test --locked --lib --test windows_native --test format6_crypto --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot --test mail_sync_e2e -- --test-threads=1
 node --check app/app.js; node scripts/test-web.mjs
 ```
 *(The remaining legacy Format 1–4 integration suites exercise Linux-specific `flock`/`renameat2`/`SIGSTOP` hooks and run in Linux CI.)*

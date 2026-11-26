@@ -2370,6 +2370,7 @@ fn decrypt_subscription_row(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decrypt_phase_row(
     phase_id: String,
     subscription_id: String,
