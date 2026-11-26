@@ -1,5 +1,7 @@
 # SubVault
 
+**English** · [简体中文](./README.zh-CN.md)
+
 **Keep every subscription plan, promo price jump, invoice PDF, warranty, and software license in one encrypted local vault.**
 
 SubVault combines SHA-256 original file custody with first-class subscription tracking, phased promo/trial pricing, unified currency analytics, and optional read-only multi-mailbox IMAP sync. Everything runs locally on your machine with no cloud server, bank login, or inbox OAuth token.
