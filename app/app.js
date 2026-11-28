@@ -5207,8 +5207,10 @@
     state.lastRedactedCounts = null;
     state.redactViewMode = "visual";
     state.redactUntouchedOnly = false;
+    hideRedactSelectionPopover();
     $("redact-result-wrap").classList.add("hidden");
     $("redact-custom-terms").value = "";
+    renderRedactTermChips();
     if ($("chk-redact-untouched")) $("chk-redact-untouched").checked = false;
     if ($("redact-visual-wrap")) $("redact-visual-wrap").innerHTML = "";
     if ($("redact-text-wrap")) $("redact-text-wrap").innerHTML = "";
@@ -5232,6 +5234,7 @@
   }
 
   function closeDrawer() {
+    hideRedactSelectionPopover();
     const returnTo = state.drawerReturnFocus;
     state.drawerReturnFocus = null;
     state.selectedSourceId = null;
@@ -5257,6 +5260,7 @@
   }
 
   function switchDrawerTab(tab) {
+    hideRedactSelectionPopover();
     state.activeDrawerTab = tab;
     document.querySelectorAll(".dtab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-dtab") === tab));
     ["summary", "edit", "evidence", "csv", "history", "redact"].forEach((n) => $(`dpane-${n}`).classList.toggle("hidden", n !== tab));
@@ -5355,7 +5359,161 @@
     wrap.dataset.shownCount = String(shown);
   }
 
-  function renderRedactView() {
+  function parseCustomRedactTerms() {
+    const raw = $("redact-custom-terms")?.value || "";
+    const out = [];
+    const seen = new Set();
+    for (const part of raw.split(/[,，\n]/)) {
+      const t = part.trim();
+      if (!t) continue;
+      const key = t.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(t);
+    }
+    return out;
+  }
+
+  function renderRedactTermChips() {
+    const box = $("redact-term-chips");
+    if (!box) return;
+    const terms = parseCustomRedactTerms();
+    if (!terms.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML =
+      `<span class="redact-term-label">已手动隐藏：</span>` +
+      terms.map((t, idx) =>
+        `<span class="redact-term-pill" title="${esc(t)}"><span>${esc(t)}</span>` +
+        `<button type="button" data-remove-redact-term="${idx}" aria-label="移除 ${esc(t)}">×</button></span>`
+      ).join("") +
+      `<button type="button" class="redact-term-clear" id="btn-redact-clear-terms">清空</button>`;
+  }
+
+  function hideRedactSelectionPopover() {
+    state.pendingRedactSelection = "";
+    const pop = $("redact-sel-popover");
+    if (pop) pop.classList.add("hidden");
+  }
+
+  function hideRedactSelectionPopoverOnScroll() {
+    if (Date.now() - (state.redactPopShownAt || 0) < 150) return;
+    hideRedactSelectionPopover();
+  }
+
+  function sanitizeSwipeRedactCandidate(raw) {
+    const s = String(raw || "").replace(/[\u00a0\t]+/g, " ").trim();
+    if (!s || s.length > 120 || /\r|\n/.test(s)) return "";
+    // Reject selections consisting purely of existing redaction placeholders
+    const stripped = s
+      .replace(/\[(?:REDACTED_[A-Z]+_\d+|AMOUNT_\d+|DATE_[A-Z_]+_\d+|STRIPPED_[A-Z]+|图片已隐藏[^\]]*)\]/g, "")
+      .trim();
+    if (!stripped) return "";
+    return s;
+  }
+
+  function showRedactSelectionPopover(text, clientX, topY, bottomY) {
+    const pop = $("redact-sel-popover");
+    const btn = $("btn-redact-pop-hide");
+    if (!pop || !btn) return;
+    state.pendingRedactSelection = text;
+    const shortLabel = text.length > 22 ? `${text.slice(0, 22)}…` : text;
+    btn.textContent = `隐藏「${shortLabel}」`;
+    btn.title = `追加到脱敏词列表并立即刷新：${text}`;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const clampedX = Math.max(140, Math.min(vw - 140, clientX));
+    const placeBelow = topY < 56;
+    const rawY = placeBelow ? bottomY + 8 : topY - 8;
+    const clampedY = placeBelow
+      ? Math.max(16, Math.min(vh - 48, rawY))
+      : Math.max(48, Math.min(vh - 16, rawY));
+    pop.classList.toggle("below", placeBelow);
+    pop.style.left = `${Math.round(clampedX)}px`;
+    pop.style.top = `${Math.round(clampedY)}px`;
+    state.redactPopShownAt = Date.now();
+    pop.classList.remove("hidden");
+  }
+
+  function inspectRedactSelection(win, containerEl, iframeEl) {
+    if (!win || !win.getSelection) return;
+    const sel = win.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideRedactSelectionPopover();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (containerEl && !containerEl.contains(range.commonAncestorContainer)) {
+      hideRedactSelectionPopover();
+      return;
+    }
+    const text = sanitizeSwipeRedactCandidate(sel.toString());
+    if (!text) {
+      hideRedactSelectionPopover();
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      hideRedactSelectionPopover();
+      return;
+    }
+    const offset = iframeEl ? iframeEl.getBoundingClientRect() : { left: 0, top: 0 };
+    const cx = offset.left + rect.left + rect.width / 2;
+    const topY = offset.top + rect.top;
+    const bottomY = offset.top + rect.bottom;
+    showRedactSelectionPopover(text, cx, topY, bottomY);
+  }
+
+  function addCustomRedactTerm(term) {
+    const cleaned = sanitizeSwipeRedactCandidate(term);
+    if (!cleaned) {
+      showToast("请先在下方用鼠标划选要隐藏的词（单行，非占位符）", "info");
+      return;
+    }
+    const inp = $("redact-custom-terms");
+    const existing = parseCustomRedactTerms();
+    if (!existing.some((t) => t.toLowerCase() === cleaned.toLowerCase())) {
+      existing.push(cleaned);
+      inp.value = existing.join(", ");
+    }
+    hideRedactSelectionPopover();
+    renderRedactTermChips();
+    try { window.getSelection?.()?.removeAllRanges(); } catch (_) {}
+    runSourceRedaction({ preserveScroll: true, addedTerm: cleaned });
+  }
+
+  function getActiveRedactSelectionText() {
+    if (state.pendingRedactSelection) return state.pendingRedactSelection;
+    if (state.redactViewMode === "visual") {
+      const iframe = $("redact-visual-wrap")?.querySelector("iframe");
+      try {
+        const s = iframe?.contentWindow?.getSelection?.()?.toString() || "";
+        if (s.trim()) return s.trim();
+      } catch (_) {}
+    }
+    return (window.getSelection ? window.getSelection().toString() : "").trim();
+  }
+
+  function captureRedactScrollPosition() {
+    if (state.redactViewMode === "visual") {
+      const iframe = $("redact-visual-wrap")?.querySelector("iframe");
+      try {
+        return iframe?.contentDocument?.documentElement?.scrollTop || iframe?.contentDocument?.body?.scrollTop || 0;
+      } catch (_) {
+        return 0;
+      }
+    }
+    if (state.redactViewMode === "text") {
+      return $("redact-text-wrap")?.scrollTop || 0;
+    }
+    return 0;
+  }
+
+  function renderRedactView(restoreScrollTop = null) {
+    hideRedactSelectionPopover();
     const hasVisual = Boolean(state.lastRedactedHtml);
     const visualBtn = $("btn-redact-mode-visual");
     if (visualBtn) visualBtn.classList.toggle("hidden", !hasVisual);
@@ -5366,7 +5524,10 @@
     document.querySelectorAll("[data-redact-mode]").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-redact-mode") === mode);
     });
-    $("redact-text-tools")?.classList.toggle("hidden", mode !== "text");
+    const canSwipe = mode === "visual" || mode === "text";
+    $("redact-text-tools")?.classList.toggle("hidden", !canSwipe);
+    $("lbl-redact-untouched")?.classList.toggle("hidden", mode !== "text");
+    $("redact-swipe-tip")?.classList.toggle("hidden", !canSwipe);
     $("redact-visual-wrap")?.classList.toggle("hidden", mode !== "visual");
     $("redact-text-wrap")?.classList.toggle("hidden", mode !== "text");
     $("redact-raw-wrap")?.classList.toggle("hidden", mode !== "raw");
@@ -5375,14 +5536,38 @@
       const box = $("redact-visual-wrap");
       if (box) {
         const iframe = document.createElement("iframe");
-        iframe.setAttribute("sandbox", "");
+        // Sanitized HTML has zero scripts/URLs and strict CSP `default-src 'none'`;
+        // allow-same-origin WITHOUT allow-scripts enables parent-realm swipe-to-redact selection only.
+        iframe.setAttribute("sandbox", "allow-same-origin");
         iframe.title = "脱敏可视化排版预览";
+        iframe.addEventListener("load", () => {
+          try {
+            const doc = iframe.contentDocument;
+            const win = iframe.contentWindow;
+            if (!doc || !win) return;
+            if (typeof restoreScrollTop === "number" && restoreScrollTop > 0) {
+              doc.documentElement.scrollTop = restoreScrollTop;
+              if (doc.body) doc.body.scrollTop = restoreScrollTop;
+            }
+            const onCheck = () => setTimeout(() => inspectRedactSelection(win, doc.body, iframe), 10);
+            doc.addEventListener("mouseup", onCheck);
+            doc.addEventListener("keyup", onCheck);
+            doc.addEventListener("scroll", hideRedactSelectionPopoverOnScroll, { passive: true });
+            doc.addEventListener("mousedown", (ev) => {
+              if (ev.button === 0) hideRedactSelectionPopover();
+            });
+          } catch (_) {}
+        });
         iframe.srcdoc = state.lastRedactedHtml;
         box.innerHTML = "";
         box.appendChild(iframe);
       }
     } else if (mode === "text") {
       renderRedactHighlightedText();
+      if (typeof restoreScrollTop === "number" && restoreScrollTop > 0) {
+        const wrap = $("redact-text-wrap");
+        if (wrap) wrap.scrollTop = restoreScrollTop;
+      }
     } else if (mode === "raw" && state.selectedSourceId) {
       const rawBox = $("redact-raw-wrap");
       if (rawBox && rawBox.dataset.rawLoadedSid !== state.selectedSourceId) {
@@ -5395,10 +5580,12 @@
     }
   }
 
-  async function runSourceRedaction() {
+  async function runSourceRedaction(opts = {}) {
     const reqSid = state.selectedSourceId;
     if (!reqSid) return;
-    const terms = ($("redact-custom-terms").value || "").split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+    const savedScroll = opts.preserveScroll ? captureRedactScrollPosition() : null;
+    const terms = parseCustomRedactTerms();
+    renderRedactTermChips();
     const btn = $("btn-run-redact");
     const origLabel = btn.textContent;
     btn.disabled = true;
@@ -5416,10 +5603,14 @@
         state.redactViewMode = state.lastRedactedHtml ? "visual" : "text";
       }
       const total = Number(res.total_redactions || 0);
-      $("redact-stats").textContent = `已完成本地脱敏：共替换 ${total} 处敏感信息（不影响原件）。请扫一眼确认无个人姓名或地址残留。`;
+      $("redact-stats").textContent = `已完成本地脱敏：共替换 ${total} 处敏感信息（不影响原件）。请扫一眼确认无个人姓名、卡号或订单号残留。`;
       renderRedactBreakdown(state.lastRedactedCounts);
       $("redact-result-wrap").classList.remove("hidden");
-      renderRedactView();
+      renderRedactView(savedScroll);
+      if (opts.addedTerm) {
+        const shortT = opts.addedTerm.length > 24 ? `${opts.addedTerm.slice(0, 24)}…` : opts.addedTerm;
+        showToast(`已追加隐藏「${shortT}」`, "ok");
+      }
     } catch (err) {
       if (state.selectedSourceId === reqSid) showToast(err.message, "error");
     } finally {
@@ -9542,11 +9733,32 @@
     });
 
     // Redact & Exports
-    $("btn-run-redact").addEventListener("click", runSourceRedaction);
+    $("btn-run-redact").addEventListener("click", () => runSourceRedaction());
     $("redact-custom-terms")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        runSourceRedaction();
+        runSourceRedaction({ preserveScroll: true });
+      }
+    });
+    $("redact-custom-terms")?.addEventListener("input", renderRedactTermChips);
+    $("redact-term-chips")?.addEventListener("click", (e) => {
+      const clearBtn = e.target.closest("#btn-redact-clear-terms");
+      if (clearBtn) {
+        $("redact-custom-terms").value = "";
+        renderRedactTermChips();
+        runSourceRedaction({ preserveScroll: true });
+        return;
+      }
+      const remBtn = e.target.closest("[data-remove-redact-term]");
+      if (remBtn) {
+        const idx = Number(remBtn.getAttribute("data-remove-redact-term"));
+        const list = parseCustomRedactTerms();
+        if (idx >= 0 && idx < list.length) {
+          list.splice(idx, 1);
+          $("redact-custom-terms").value = list.join(", ");
+          renderRedactTermChips();
+          runSourceRedaction({ preserveScroll: true });
+        }
       }
     });
     document.querySelectorAll("[data-redact-mode]").forEach((btn) => {
@@ -9561,18 +9773,31 @@
       state.redactUntouchedOnly = Boolean(e.target.checked);
       if (state.redactViewMode === "text") renderRedactHighlightedText();
     });
+    $("btn-redact-add-sel")?.addEventListener("mousedown", (e) => e.preventDefault());
     $("btn-redact-add-sel")?.addEventListener("click", () => {
-      const sel = (window.getSelection ? window.getSelection().toString() : "").trim();
-      if (!sel) { showToast("请先在下方文本中用鼠标划选要隐藏的词", "info"); return; }
-      if (sel.length > 120 || /\r|\n/.test(sel)) { showToast("请划选单个短语或词条（不要跨多行）", "info"); return; }
-      if (/^\[(?:REDACTED_|AMOUNT_|DATE_|STRIPPED_)/.test(sel)) { showToast("选中内容已经是脱敏占位符了", "info"); return; }
-      const inp = $("redact-custom-terms");
-      const existing = (inp.value || "").split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
-      if (!existing.some((t) => t.toLowerCase() === sel.toLowerCase())) {
-        existing.push(sel);
-        inp.value = existing.join(", ");
+      addCustomRedactTerm(getActiveRedactSelectionText());
+    });
+    $("btn-redact-pop-hide")?.addEventListener("mousedown", (e) => e.preventDefault());
+    $("btn-redact-pop-hide")?.addEventListener("click", () => {
+      addCustomRedactTerm(state.pendingRedactSelection);
+    });
+    $("btn-redact-pop-close")?.addEventListener("click", hideRedactSelectionPopover);
+    const redactTextWrap = $("redact-text-wrap");
+    if (redactTextWrap) {
+      const checkTextSel = () => setTimeout(() => inspectRedactSelection(window, redactTextWrap, null), 10);
+      redactTextWrap.addEventListener("mouseup", checkTextSel);
+      redactTextWrap.addEventListener("keyup", checkTextSel);
+      redactTextWrap.addEventListener("scroll", hideRedactSelectionPopoverOnScroll, { passive: true });
+    }
+    $("detail-drawer")?.addEventListener("scroll", hideRedactSelectionPopoverOnScroll, { passive: true });
+    document.addEventListener("mousedown", (e) => {
+      const pop = $("redact-sel-popover");
+      if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) {
+        if (!e.target.closest("#btn-redact-add-sel")) hideRedactSelectionPopover();
       }
-      runSourceRedaction();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") hideRedactSelectionPopover();
     });
     $("btn-copy-redact").addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(state.lastRedactedText); showToast("脱敏文本已复制", "ok"); } catch (_) { showToast("请点下载 .txt", "error"); }

@@ -204,6 +204,14 @@ impl Redactor {
         self.redact_inline_patterns(&s)
     }
 
+    /// CSS-safe redaction for `style="..."` attributes and `<style>` blocks:
+    /// strips URLs, emails, and custom terms without corrupting hex colors like `#333333`.
+    fn redact_css_value(&mut self, css: &str) -> String {
+        let s = self.redact_custom_terms(css);
+        let s = self.redact_urls_and_ips(&s);
+        self.redact_emails(&s)
+    }
+
     fn redact_custom_terms(&mut self, input: &str) -> String {
         if self.terms_sorted.is_empty() {
             return input.to_string();
@@ -241,6 +249,11 @@ impl Redactor {
             return format!("{indent}{label_slice}{placeholder}");
         }
 
+        // Standalone personal salutation line: `Dear Alex Chen,`, `Dear L,`, `尊敬的 张三：`
+        if let Some(redacted_greeting) = self.try_redact_salutation_line(indent, trimmed_start) {
+            return redacted_greeting;
+        }
+
         // General `Label:` / `标签：` / spaced CJK fapiao `名 称：` matcher
         if let Some((colon_idx, colon_ch)) = trimmed_start
             .char_indices()
@@ -266,6 +279,72 @@ impl Redactor {
             }
         }
         line.to_string()
+    }
+
+    fn try_redact_salutation_line(&mut self, indent: &str, trimmed_start: &str) -> Option<String> {
+        let trimmed = trimmed_start.trim_end();
+        let trail = &trimmed_start[trimmed.len()..];
+        let last_ch = trimmed.chars().next_back()?;
+        if !matches!(last_ch, ',' | '，' | ':' | '：') {
+            return None;
+        }
+        let body = &trimmed[..trimmed.len() - last_ch.len_utf8()];
+
+        // English: `Dear <Name>,` (short standalone greeting, excluding generic words)
+        if body.len() > 5
+            && body.is_char_boundary(5)
+            && body[..5].eq_ignore_ascii_case("dear ")
+        {
+            let prefix = &body[..5];
+            let name = body[5..].trim();
+            let name_chars = name.chars().count();
+            if (1..=40).contains(&name_chars) && !is_only_placeholders(name) {
+                let low = name.to_ascii_lowercase();
+                let generic = matches!(
+                    low.as_str(),
+                    "customer"
+                        | "valued customer"
+                        | "user"
+                        | "subscriber"
+                        | "member"
+                        | "sir"
+                        | "madam"
+                        | "sir or madam"
+                        | "sir/madam"
+                        | "team"
+                        | "all"
+                );
+                if !generic && !name.contains("http") && name.split_whitespace().count() <= 4 {
+                    let ph = self.field_placeholder(name);
+                    return Some(format!("{indent}{prefix}{ph}{last_ch}{trail}"));
+                }
+            }
+        }
+
+        // Chinese: `尊敬的 <姓名>：` / `亲爱的 <姓名>，`
+        for zh_prefix in ["尊敬的", "亲爱的"] {
+            if let Some(rest) = body.strip_prefix(zh_prefix) {
+                let name = rest.trim();
+                let name_chars = name.chars().count();
+                if (1..=20).contains(&name_chars)
+                    && !is_only_placeholders(name)
+                    && !matches!(
+                        name,
+                        "用户" | "客户" | "会员" | "订阅者" | "先生" | "女士" | "朋友" | "您"
+                    )
+                {
+                    let sep = if rest.starts_with(char::is_whitespace) {
+                        " "
+                    } else {
+                        ""
+                    };
+                    let ph = self.field_placeholder(name);
+                    return Some(format!("{indent}{zh_prefix}{sep}{ph}{last_ch}{trail}"));
+                }
+            }
+        }
+
+        None
     }
 
     fn redact_inline_patterns(&mut self, input: &str) -> String {
@@ -1286,6 +1365,9 @@ fn redact_plain_text(text: &str, redactor: &mut Redactor) -> (String, Vec<usize>
 #[derive(Default)]
 struct HtmlTableState {
     next_td_sensitive: bool,
+    inherited_sensitive: bool,
+    sensitive_td_saw_text: bool,
+    pending_inline_label: bool,
     cell_mode: HtmlCellMode,
 }
 
@@ -1295,6 +1377,42 @@ enum HtmlCellMode {
     None,
     CapturingLabel(String),
     SensitiveTd,
+}
+
+fn redact_sensitive_html_text(
+    decoded: &str,
+    redactor: &mut Redactor,
+    prefer_inline_placeholder: bool,
+) -> String {
+    if decoded.trim().is_empty() {
+        return decoded.to_string();
+    }
+    let trimmed = decoded.trim();
+    let lead_len = decoded.len() - decoded.trim_start().len();
+    let trail_start = decoded.trim_end().len();
+    let lead = &decoded[..lead_len];
+    let trail = &decoded[trail_start..];
+    let after_terms = redactor.redact_custom_terms(trimmed);
+    if is_only_placeholders(&after_terms) {
+        return format!("{lead}{after_terms}{trail}");
+    }
+    if prefer_inline_placeholder {
+        let after_inline = redactor.redact_inline_patterns(&after_terms);
+        if is_only_placeholders(&after_inline) {
+            return format!("{lead}{after_inline}{trail}");
+        }
+    }
+    let ph = redactor.field_placeholder(trimmed);
+    format!("{lead}{ph}{trail}")
+}
+
+fn is_standalone_inline_sensitive_label(decoded: &str) -> bool {
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return false;
+    }
+    let ends_colon = trimmed.ends_with(':') || trimmed.ends_with('：');
+    ends_colon && is_sensitive_label(trimmed)
 }
 
 fn redact_html(html: &str, redactor: &mut Redactor) -> (String, Vec<usize>) {
@@ -1348,36 +1466,32 @@ fn redact_html(html: &str, redactor: &mut Redactor) -> (String, Vec<usize>) {
         let text_seg = &normalized[i..next_lt];
         let decoded = html_escape::decode_html_entities(text_seg);
         let state = table_stack.last_mut().expect("table_stack is non-empty");
-        match &mut state.cell_mode {
-            HtmlCellMode::SensitiveTd => {
-                let redacted = if decoded.trim().is_empty() {
-                    decoded.into_owned()
-                } else {
-                    let trimmed = decoded.trim();
-                    let after_terms = redactor.redact_custom_terms(trimmed);
-                    let lead_len = decoded.len() - decoded.trim_start().len();
-                    let trail_start = decoded.trim_end().len();
-                    let lead = &decoded[..lead_len];
-                    let trail = &decoded[trail_start..];
-                    if is_only_placeholders(&after_terms) {
-                        format!("{lead}{after_terms}{trail}")
-                    } else {
-                        let ph = redactor.field_placeholder(trimmed);
-                        format!("{lead}{ph}{trail}")
+        if state.inherited_sensitive || matches!(state.cell_mode, HtmlCellMode::SensitiveTd) {
+            if !decoded.trim().is_empty() {
+                state.sensitive_td_saw_text = true;
+            }
+            let redacted = redact_sensitive_html_text(&decoded, redactor, false);
+            out.push_str(&escape_html_text(&redacted));
+        } else if state.pending_inline_label && !decoded.trim().is_empty() {
+            state.pending_inline_label = false;
+            let redacted = redact_sensitive_html_text(&decoded, redactor, true);
+            out.push_str(&escape_html_text(&redacted));
+        } else {
+            if is_standalone_inline_sensitive_label(&decoded) {
+                state.pending_inline_label = true;
+            }
+            match &mut state.cell_mode {
+                HtmlCellMode::CapturingLabel(buf) => {
+                    if buf.len() < 256 {
+                        buf.push_str(&decoded);
                     }
-                };
-                out.push_str(&escape_html_text(&redacted));
-            }
-            HtmlCellMode::CapturingLabel(buf) => {
-                if buf.len() < 256 {
-                    buf.push_str(&decoded);
+                    let (redacted_seg, _) = redactor.redact_text_node(&decoded);
+                    out.push_str(&escape_html_text(&redacted_seg));
                 }
-                let (redacted_seg, _) = redactor.redact_text_node(&decoded);
-                out.push_str(&escape_html_text(&redacted_seg));
-            }
-            HtmlCellMode::None => {
-                let (redacted_seg, _) = redactor.redact_text_node(&decoded);
-                out.push_str(&escape_html_text(&redacted_seg));
+                HtmlCellMode::None | HtmlCellMode::SensitiveTd => {
+                    let (redacted_seg, _) = redactor.redact_text_node(&decoded);
+                    out.push_str(&escape_html_text(&redacted_seg));
+                }
             }
         }
         i = next_lt;
@@ -1405,14 +1519,33 @@ fn update_html_table_state(
     is_self_closing: bool,
     lower_name: &str,
 ) {
+    if matches!(
+        lower_name,
+        "br" | "div" | "p" | "tr" | "td" | "th" | "li" | "table" | "hr"
+    ) {
+        if let Some(top) = table_stack.last_mut() {
+            top.pending_inline_label = false;
+        }
+    }
     match (is_closing, lower_name) {
         (false, "table") if !is_self_closing => {
-            if let Some(top) = table_stack.last_mut() {
+            let child_inherited = if let Some(top) = table_stack.last_mut() {
                 if matches!(top.cell_mode, HtmlCellMode::CapturingLabel(_)) {
                     top.cell_mode = HtmlCellMode::None;
                 }
-            }
-            table_stack.push(HtmlTableState::default());
+                let sens =
+                    top.inherited_sensitive || matches!(top.cell_mode, HtmlCellMode::SensitiveTd);
+                if sens {
+                    top.sensitive_td_saw_text = true;
+                }
+                sens
+            } else {
+                false
+            };
+            table_stack.push(HtmlTableState {
+                inherited_sensitive: child_inherited,
+                ..HtmlTableState::default()
+            });
         }
         (true, "table") => {
             if table_stack.len() > 1 {
@@ -1425,11 +1558,13 @@ fn update_html_table_state(
             if let Some(top) = table_stack.last_mut() {
                 top.cell_mode = HtmlCellMode::None;
                 top.next_td_sensitive = false;
+                top.sensitive_td_saw_text = false;
             }
         }
         (false, "th") => {
             if let Some(top) = table_stack.last_mut() {
                 top.next_td_sensitive = false;
+                top.sensitive_td_saw_text = false;
                 top.cell_mode = if is_self_closing {
                     HtmlCellMode::None
                 } else {
@@ -1444,8 +1579,8 @@ fn update_html_table_state(
                         top.next_td_sensitive = true;
                     }
                 }
+                top.sensitive_td_saw_text = false;
                 if is_self_closing {
-                    top.next_td_sensitive = false;
                     top.cell_mode = HtmlCellMode::None;
                 } else if top.next_td_sensitive {
                     top.next_td_sensitive = false;
@@ -1457,9 +1592,13 @@ fn update_html_table_state(
         }
         (true, "th" | "td") => {
             if let Some(top) = table_stack.last_mut() {
+                let saw_text = top.sensitive_td_saw_text;
+                top.sensitive_td_saw_text = false;
                 top.next_td_sensitive = match std::mem::take(&mut top.cell_mode) {
                     HtmlCellMode::CapturingLabel(buf) => is_sensitive_label(&buf),
-                    HtmlCellMode::SensitiveTd | HtmlCellMode::None => false,
+                    // Preserve sensitivity across empty gutter/spacer cells like `<td width="10"></td>`
+                    HtmlCellMode::SensitiveTd => !saw_text,
+                    HtmlCellMode::None => false,
                 };
             }
         }
@@ -1656,6 +1795,11 @@ fn sanitize_html_tag(tag: &str, redactor: &mut Redactor) -> String {
             ) {
                 let ph = redactor.url_placeholder(raw_val);
                 out.push_str(&format!(" {attr_name}={quote_char}{ph}{quote_char}"));
+            } else if lower_attr == "style" {
+                let decoded_attr = html_escape::decode_html_entities(raw_val);
+                let cleaned = redactor.redact_css_value(&decoded_attr);
+                let escaped = escape_html_attr(&cleaned, quote_char);
+                out.push_str(&format!(" {attr_name}={quote_char}{escaped}{quote_char}"));
             } else {
                 let decoded_attr = html_escape::decode_html_entities(raw_val);
                 let cleaned = redactor.redact_inline_only(&decoded_attr);
@@ -1923,37 +2067,33 @@ fn redact_html_visual(html: &str, redactor: &mut Redactor) -> String {
         let text_seg = &normalized[i..next_lt];
         let decoded = html_escape::decode_html_entities(text_seg);
         let state = table_stack.last_mut().expect("table_stack is non-empty");
-        let redacted = match &mut state.cell_mode {
-            HtmlCellMode::SensitiveTd => {
-                if decoded.trim().is_empty() {
-                    decoded.into_owned()
-                } else {
-                    let trimmed = decoded.trim();
-                    let after_terms = redactor.redact_custom_terms(trimmed);
-                    let lead_len = decoded.len() - decoded.trim_start().len();
-                    let trail_start = decoded.trim_end().len();
-                    let lead = &decoded[..lead_len];
-                    let trail = &decoded[trail_start..];
-                    if is_only_placeholders(&after_terms) {
-                        format!("{lead}{after_terms}{trail}")
-                    } else {
-                        let ph = redactor.field_placeholder(trimmed);
-                        format!("{lead}{ph}{trail}")
+        let redacted =
+            if state.inherited_sensitive || matches!(state.cell_mode, HtmlCellMode::SensitiveTd) {
+                if !decoded.trim().is_empty() {
+                    state.sensitive_td_saw_text = true;
+                }
+                redact_sensitive_html_text(&decoded, redactor, false)
+            } else if state.pending_inline_label && !decoded.trim().is_empty() {
+                state.pending_inline_label = false;
+                redact_sensitive_html_text(&decoded, redactor, true)
+            } else {
+                if is_standalone_inline_sensitive_label(&decoded) {
+                    state.pending_inline_label = true;
+                }
+                match &mut state.cell_mode {
+                    HtmlCellMode::CapturingLabel(buf) => {
+                        if buf.len() < 256 {
+                            buf.push_str(&decoded);
+                        }
+                        let (redacted_seg, _) = redactor.redact_text_node(&decoded);
+                        redacted_seg
+                    }
+                    HtmlCellMode::None | HtmlCellMode::SensitiveTd => {
+                        let (redacted_seg, _) = redactor.redact_text_node(&decoded);
+                        redacted_seg
                     }
                 }
-            }
-            HtmlCellMode::CapturingLabel(buf) => {
-                if buf.len() < 256 {
-                    buf.push_str(&decoded);
-                }
-                let (redacted_seg, _) = redactor.redact_text_node(&decoded);
-                redacted_seg
-            }
-            HtmlCellMode::None => {
-                let (redacted_seg, _) = redactor.redact_text_node(&decoded);
-                redacted_seg
-            }
-        };
+            };
         out.push_str(&highlight_placeholders_html(&redacted));
         i = next_lt;
     }
@@ -1973,7 +2113,7 @@ fn sanitize_css_for_redacted_preview(css: &str, redactor: &mut Redactor) -> Stri
     let mut scrubbed = strip_css_at_imports(css);
     scrubbed = strip_css_fn_call(&scrubbed, "url(", "none");
     scrubbed = strip_css_fn_call(&scrubbed, "expression(", "0");
-    let cleaned = redactor.redact_inline_only(&scrubbed);
+    let cleaned = redactor.redact_css_value(&scrubbed);
     cleaned.replace("</", "<\\/")
 }
 
@@ -3378,13 +3518,65 @@ fn match_last4_card_ref(s: &str, start: usize) -> Option<(&str, &str, usize)> {
         }
     }
 
+    // 3. Card network / bank brand + separator + last 4 digits (`Mastercard-4321`, `Visa 9876`, `银联-1234`)
+    if start == 0 || !bytes[start - 1].is_ascii_alphanumeric() {
+        const BRAND_PREFIXES: &[&str] = &[
+            "american express",
+            "mastercard",
+            "master card",
+            "unionpay",
+            "discover",
+            "diners club",
+            "diners",
+            "visa",
+            "amex",
+            "jcb",
+            "银联",
+            "信用卡",
+            "借记卡",
+        ];
+        for brand in BRAND_PREFIXES {
+            let matched = if brand.is_ascii() {
+                tail.len() > brand.len() + 4
+                    && tail.is_char_boundary(brand.len())
+                    && tail[..brand.len()].eq_ignore_ascii_case(brand)
+            } else {
+                tail.starts_with(brand)
+            };
+            if matched {
+                let mut p = brand.len();
+                let mut has_sep = false;
+                while p < tail.len() {
+                    let ch = tail[p..].chars().next().unwrap();
+                    if matches!(ch, '-' | '–' | ':' | '：' | ' ' | '\t' | '\u{00A0}' | '*' | '•' | '＊')
+                    {
+                        has_sep = true;
+                        p += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if has_sep
+                    && p + 4 <= tail.len()
+                    && tail.as_bytes()[p..p + 4].iter().all(u8::is_ascii_digit)
+                    && !tail
+                        .as_bytes()
+                        .get(p + 4)
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    return Some((&tail[..p], &tail[p..p + 4], start + p + 4));
+                }
+            }
+        }
+    }
+
     None
 }
 
 fn match_prefixed_code(s: &str, start: usize) -> Option<usize> {
     const PREFIXES: &[&str] = &[
         "INV", "ORD", "SUB", "TXN", "REF", "REC", "SYN", "ACCT", "CUST", "PO", "BILL", "CH",
-        "INVOICE",
+        "INVOICE", "SOP", "GPA",
     ];
     let bytes = s.as_bytes();
     if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
@@ -3392,16 +3584,19 @@ fn match_prefixed_code(s: &str, start: usize) -> Option<usize> {
     }
     let tail = &s[start..];
     for prefix in PREFIXES {
+        let allow_dot = matches!(*prefix, "SOP" | "GPA");
         if tail.len() > prefix.len() + 2
             && tail.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-            && matches!(tail.as_bytes()[prefix.len()], b'-' | b'_' | b'#')
+            && (matches!(tail.as_bytes()[prefix.len()], b'-' | b'_' | b'#')
+                || (allow_dot && tail.as_bytes()[prefix.len()] == b'.'))
         {
             let mut p = prefix.len() + 1;
             let body_start = p;
             let mut has_digit = false;
             while p < tail.len()
                 && (tail.as_bytes()[p].is_ascii_alphanumeric()
-                    || matches!(tail.as_bytes()[p], b'-' | b'_'))
+                    || matches!(tail.as_bytes()[p], b'-' | b'_')
+                    || (allow_dot && tail.as_bytes()[p] == b'.'))
             {
                 if tail.as_bytes()[p].is_ascii_digit() {
                     has_digit = true;
@@ -3701,6 +3896,22 @@ fn match_long_number_or_phone(s: &str, start: usize) -> Option<usize> {
         || (sep_count > 0 && digits >= 10)
         || (has_plus && digits >= 8)
     {
+        // Guard against 6/8-digit CSS hex colors like `color: #333333;`
+        if sep_count == 0 && matches!(digits, 6 | 8) && start > 0 && bytes[start - 1] == b'#' {
+            let mut ctx_start = start.saturating_sub(32);
+            while ctx_start > 0 && !s.is_char_boundary(ctx_start) {
+                ctx_start -= 1;
+            }
+            let ctx = s[ctx_start..start - 1].to_ascii_lowercase();
+            if ctx.contains("color")
+                || ctx.contains("background")
+                || ctx.contains("border")
+                || ctx.contains("fill")
+                || ctx.contains("stroke")
+            {
+                return None;
+            }
+        }
         Some(last_digit_end)
     } else {
         None
@@ -4453,5 +4664,69 @@ mod tests {
             protection: None,
         };
         assert!(build_redacted_preview_html(&loaded_pdf, InputKind::Pdf, &terms).is_none());
+    }
+
+    #[test]
+    fn redacts_google_play_sop_order_mastercard_nested_table_and_preserves_css_hex_colors() {
+        let html = concat!(
+            "<html><body style=\"color: #333333; background-color: #757575;\">\n",
+            "<div style=\"color: #333333; background-color: #757575;\">\n",
+            "<p>Dear Alex Chen,</p>\n",
+            "<div><b>\n订单号： </b> SOP.3312-4456-7789-12345<br>\n",
+            "<b>\n订购时间： </b> 2026年10月1日 GMT+9 18:26:30<br>\n",
+            "<b>\n您的账号：</b> buyer@example.com</div>\n",
+            "<table><tr><td>付款方式： </td><td><table><tbody><tr><td>Mastercard-4321</td></tr></tbody></table></td></tr></table>\n",
+            "<p>Also Visa-9876 and GPA.1111-2222-3333-44444 and ₺699.99/month</p>\n",
+            "<table><tr><td><b>Apple Account</b></td><td width=\"10\"></td><td>alice.icloud@example.com</td></tr></table>\n",
+            "</div></body></html>\n"
+        );
+        let mut redactor = Redactor::new(Vec::new());
+        let (out, _) = redact_html(html, &mut redactor);
+
+        // CSS hex colors must NOT be corrupted into #[REDACTED_ID_...]
+        assert!(out.contains("color: #333333;"), "{out}");
+        assert!(out.contains("background-color: #757575;"), "{out}");
+        // Sensitive order IDs, card numbers, salutations, emails, and amounts must be redacted
+        for secret in [
+            "SOP.3312-4456-7789-12345",
+            "GPA.1111-2222-3333-44444",
+            "Mastercard-4321",
+            "4321",
+            "9876",
+            "Alex Chen",
+            "buyer@example.com",
+            "alice.icloud@example.com",
+            "699.99",
+        ] {
+            assert!(!out.contains(secret), "HTML redaction leaked {secret:?}:\n{out}");
+        }
+
+        // Visual preview must also redact all of the above and preserve CSS hex colors
+        let loaded = LoadedInput {
+            bytes: html.as_bytes().to_vec(),
+            media_type: Some("text/html".into()),
+            input_mode: "vault_source",
+            source_id: Some("src_gplay_html".into()),
+            vault_format: Some(6),
+            protection: None,
+        };
+        let preview = build_redacted_preview_html(&loaded, InputKind::Html, &[]).unwrap();
+        assert!(preview.contains("#333333"), "{preview}");
+        assert!(preview.contains("#757575"), "{preview}");
+        for secret in [
+            "SOP.3312-4456-7789-12345",
+            "GPA.1111-2222-3333-44444",
+            "4321",
+            "9876",
+            "Alex Chen",
+            "buyer@example.com",
+            "alice.icloud@example.com",
+            "699.99",
+        ] {
+            assert!(
+                !preview.contains(secret),
+                "Visual preview leaked {secret:?}:\n{preview}"
+            );
+        }
     }
 }
