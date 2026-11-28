@@ -846,7 +846,7 @@ fn commit(
     )
     .map_err(|err| db_fail(err, "insert_run"))?;
     let detail_plain = if session.vault_format >= 6 {
-        json!({
+        let mut detail_obj = json!({
             "extraction": extracted.status,
             "reason": extracted.reason,
             "page_count": extracted.page_count,
@@ -855,8 +855,13 @@ fn commit(
             "unmapped_glyph_runs": meta.unmapped_glyph_runs,
             "decrypted_empty_password": meta.decrypted_empty_password,
             "skipped_bad_xobjects": meta.skipped_bad_xobjects
-        })
-        .to_string()
+        });
+        if let Some(ref promo) = hints.promo_schedule {
+            if let Some(map) = detail_obj.as_object_mut() {
+                map.insert("promo_schedule".into(), promo.to_json());
+            }
+        }
+        detail_obj.to_string()
     } else {
         json!({
             "extraction": extracted.status,

@@ -1817,6 +1817,341 @@ fn workbench_1b_2a_4a_subscriptions_phased_pricing_preferences_today_and_integri
     server.stop();
 }
 
+#[test]
+fn promo_stepup_auto_extracts_on_import_and_reextract_without_overwriting_human_edits() {
+    let tmp = Tmp::new("promo-stepup");
+    let vault_dir = tmp.path.join("enc-vault");
+    let server = WorkbenchServer::start(WorkbenchOptions {
+        port: 0,
+        open_browser: false,
+        initial_vault: None,
+    })
+    .expect("start server");
+    let addr = server.addr();
+    let token = server.token().to_string();
+
+    // 1. Init Format 6 passphrase vault
+    let (st, init_res) = api_json(
+        addr,
+        "POST",
+        "/api/vault/init",
+        &token,
+        Some(json!({
+            "path": vault_dir.display().to_string(),
+            "protection": "passphrase",
+            "passphrase": "PromoVaultPass2026!"
+        })),
+    );
+    assert_eq!(st, 200, "{init_res}");
+
+    // 2. Import Apple TRY 3-month promo confirmation + Chinese Google Play JPY 3-month promo receipt
+    let apple_html = r#"<!DOCTYPE html>
+<html>
+<head><title>Your Subscription is Confirmed</title></head>
+<body>
+<table class="moz-header-part1 moz-main-header"><tr><td><b>Subject: </b>Your Subscription is Confirmed</td></tr><tr><td><b>From: </b>Apple &lt;no_reply@email.apple.com&gt;</td></tr><tr><td><b>Date: </b>11/25/2026, 2:38 PM</td></tr></table>
+<table class="moz-header-part2 moz-main-header"><tr><td><b>To: </b>user@example.com</td></tr></table><br>
+<table>
+  <tr><td><b>App</b></td><td>Google One</td></tr>
+  <tr><td><b>Subscription</b></td><td>Google AI Pro (5 TB)</td></tr>
+  <tr><td><b>Date of Purchase</b></td><td>25 November 2026</td></tr>
+  <tr><td><b>Renewal Price</b></td><td>₺2,049.99/month</td></tr>
+  <tr><td><b>Details</b></td><td>You will be charged ₺699.99/month for 3&nbsp;months, then ₺2,049.99/month.</td></tr>
+  <tr><td colspan="2">Your subscription continues for ₺2,049.99/month starting 25 February 2027 until cancelled. You can cancel at any time.</td></tr>
+</table>
+</body></html>"#;
+
+    let gplay_html = r#"<!DOCTYPE html>
+<html>
+<head><title>您的Google Play订单收据(2026年10月1日)</title></head>
+<body>
+<table class="moz-header-part1 moz-main-header"><tr><td><b>Subject: </b>您的Google Play订单收据(2026年10月1日)</td></tr><tr><td><b>From: </b>Google Play &lt;googleplay-noreply@google.com&gt;</td></tr><tr><td><b>Date: </b>10/1/2026, 5:26 PM</td></tr></table>
+<table class="moz-header-part2 moz-main-header"><tr><td><b>To: </b>buyer@example.com</td></tr></table><br>
+<div>非常感谢！</div>
+<div>您在 Google Play 上向Google Digital Inc.购买了订阅。如果您未取消订阅，我们会<b>自动向您收取 3 个月的费用，价格为 ￥18,200/月，之后自 2027年1月1日起，价格为 ￥36,400/月</b>。您可以随时取消订阅。</div>
+<div><b>订单号：</b> SOP.3312-4456-7789-12345<br><b>订购时间：</b> 2026年10月1日 GMT+9 18:26:30<br><b>您的账号：</b> buyer@example.com</div>
+<table><tr><td>Google AI Ultra (30 TB) (Google One)（开发者：Google LLC）</td><td>￥18,200/月</td></tr></table>
+<div>总计: ￥18,200/月</div>
+</body></html>"#;
+
+    let (st, imp_apple) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "apple-try-promo.html",
+            "content_base64": B64.encode(apple_html.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_apple}");
+    let apple_sid = imp_apple["result"]["source_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, imp_gplay) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "gplay-jpy-promo.html",
+            "content_base64": B64.encode(gplay_html.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_gplay}");
+    let gplay_sid = imp_gplay["result"]["source_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Verify workspace on 2026-11-28 auto-populates 2-phase schedules for BOTH subscriptions
+    let (st, ws) = api_json(addr, "GET", "/api/workspace?today=2026-11-28", &token, None);
+    assert_eq!(st, 200, "{ws}");
+    let subs = ws["subscriptions"].as_array().expect("subscriptions array");
+    assert_eq!(subs.len(), 2, "expected 2 subscriptions: {subs:?}");
+
+    let apple_sub = subs
+        .iter()
+        .find(|s| s["latest_source_id"].as_str() == Some(apple_sid.as_str()))
+        .expect("apple subscription");
+    assert_eq!(apple_sub["phases"].as_array().unwrap().len(), 2, "{apple_sub}");
+    assert_eq!(apple_sub["phases"][0]["phase_kind"], "promo");
+    assert_eq!(apple_sub["phases"][0]["currency"], "TRY");
+    assert_eq!(apple_sub["phases"][0]["amount_text"], "699.99");
+    assert_eq!(apple_sub["phases"][0]["starts_on"], "2026-11-25");
+    assert_eq!(apple_sub["phases"][0]["ends_on"], "2027-02-25");
+    assert_eq!(apple_sub["phases"][0]["cycle_count"], 3);
+    assert_eq!(apple_sub["phases"][0]["remaining_cycles"], 2);
+    assert_eq!(apple_sub["phases"][1]["phase_kind"], "regular");
+    assert_eq!(apple_sub["phases"][1]["currency"], "TRY");
+    assert_eq!(apple_sub["phases"][1]["amount_text"], "2049.99");
+    assert_eq!(apple_sub["phases"][1]["starts_on"], "2027-02-25");
+    assert_eq!(apple_sub["phase_transition_date"], "2027-02-25");
+    assert_eq!(apple_sub["upcoming_amount_text"], "699.99");
+    assert_eq!(apple_sub["forward_12m_cents"], 2 * 69_999 + 10 * 204_999);
+
+    let gplay_sub = subs
+        .iter()
+        .find(|s| s["latest_source_id"].as_str() == Some(gplay_sid.as_str()))
+        .expect("gplay subscription");
+    assert_eq!(gplay_sub["phases"].as_array().unwrap().len(), 2, "{gplay_sub}");
+    assert_eq!(gplay_sub["phases"][0]["phase_kind"], "promo");
+    assert_eq!(gplay_sub["phases"][0]["currency"], "JPY");
+    assert_eq!(gplay_sub["phases"][0]["amount_text"], "18200.00");
+    assert_eq!(gplay_sub["phases"][0]["starts_on"], "2026-10-01");
+    assert_eq!(gplay_sub["phases"][0]["ends_on"], "2027-01-01");
+    assert_eq!(gplay_sub["phases"][0]["cycle_count"], 3);
+    assert_eq!(gplay_sub["phases"][0]["remaining_cycles"], 1);
+    assert_eq!(gplay_sub["phases"][1]["phase_kind"], "regular");
+    assert_eq!(gplay_sub["phases"][1]["currency"], "JPY");
+    assert_eq!(gplay_sub["phases"][1]["amount_text"], "36400.00");
+    assert_eq!(gplay_sub["phases"][1]["starts_on"], "2027-01-01");
+    assert_eq!(gplay_sub["phase_transition_date"], "2027-01-01");
+    assert_eq!(gplay_sub["upcoming_amount_text"], "18200.00");
+
+    // 4. Proactive Radar `promo_stepup` fires within 14 days before each step-up date
+    let (st, ws_dec) = api_json(addr, "GET", "/api/workspace?today=2026-12-25", &token, None);
+    assert_eq!(st, 200, "{ws_dec}");
+    assert!(
+        ws_dec["asset_radar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "promo_stepup" && r["days_left"] == 7 && r["currency"] == "JPY"),
+        "expected JPY promo_stepup radar: {}",
+        ws_dec["asset_radar"]
+    );
+    let (st, ws_feb) = api_json(addr, "GET", "/api/workspace?today=2027-02-15", &token, None);
+    assert_eq!(st, 200, "{ws_feb}");
+    assert!(
+        ws_feb["asset_radar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "promo_stepup" && r["days_left"] == 10 && r["currency"] == "TRY"),
+        "expected TRY promo_stepup radar: {}",
+        ws_feb["asset_radar"]
+    );
+
+    // After both step-ups (2027-03-01), both subscriptions automatically bill at regular prices
+    let (st, ws_mar) = api_json(addr, "GET", "/api/workspace?today=2027-03-01", &token, None);
+    assert_eq!(st, 200, "{ws_mar}");
+    let mar_subs = ws_mar["subscriptions"].as_array().unwrap();
+    let mar_apple = mar_subs
+        .iter()
+        .find(|s| s["latest_source_id"].as_str() == Some(apple_sid.as_str()))
+        .unwrap();
+    assert_eq!(mar_apple["current_phase"]["phase_kind"], "regular");
+    assert_eq!(mar_apple["upcoming_amount_text"], "2049.99");
+    let mar_gplay = mar_subs
+        .iter()
+        .find(|s| s["latest_source_id"].as_str() == Some(gplay_sid.as_str()))
+        .unwrap();
+    assert_eq!(mar_gplay["current_phase"]["phase_kind"], "regular");
+    assert_eq!(mar_gplay["upcoming_amount_text"], "36400.00");
+
+    // 5. Passphrase vault zero-plaintext check on disk (promo_schedule & step-up prices encrypted!)
+    let db_bytes = fs::read(vault_dir.join("vault.db")).expect("read vault.db");
+    let db_lossy = String::from_utf8_lossy(&db_bytes);
+    for needle in ["promo_schedule", "2049.99", "36400.00", "2027-02-25", "2027-01-01"] {
+        assert!(
+            !db_lossy.contains(needle),
+            "plaintext `{needle}` leaked into encrypted vault.db"
+        );
+    }
+
+    // 6. Human-edit protection: user manually edits Apple subscription phases -> reextract MUST NOT overwrite!
+    let apple_sub_id = apple_sub["subscription_id"].as_str().unwrap().to_string();
+    let (st, saved) = api_json(
+        addr,
+        "POST",
+        "/api/subscriptions/save",
+        &token,
+        Some(json!({
+            "subscription_id": apple_sub_id,
+            "vendor": "Google One",
+            "plan_name": "Google AI Pro (5 TB)",
+            "account_label": "user@example.com",
+            "cadence_unit": "month",
+            "cadence_count": 1,
+            "lifecycle_status": "active",
+            "anchor_date": "2026-11-25",
+            "phases": [
+                { "phase_kind": "promo", "amount_text": "699.99", "currency": "TRY", "starts_on": "2026-11-25", "ends_on": "2027-02-25", "cycle_count": 3 },
+                { "phase_kind": "regular", "amount_text": "1999.00", "currency": "TRY", "starts_on": "2027-02-25" }
+            ],
+            "today": "2026-11-28"
+        })),
+    );
+    assert_eq!(st, 200, "{saved}");
+    let (st, reex_human) = api_json(
+        addr,
+        "POST",
+        "/api/sources/reextract",
+        &token,
+        Some(json!({ "source_id": apple_sid, "today": "2026-11-28" })),
+    );
+    assert_eq!(st, 200, "{reex_human}");
+    let preserved_sub = reex_human["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["subscription_id"] == apple_sub_id)
+        .unwrap();
+    assert_eq!(preserved_sub["user_edited"], true);
+    assert_eq!(
+        preserved_sub["phases"][1]["amount_text"], "1999.00",
+        "reextract must never overwrite human-edited subscription phases"
+    );
+
+    // 7. Pre-upgrade legacy 1-phase auto-subscription upgrades cleanly via POST /api/sources/reextract!
+    let open_vault = tmp.path.join("open-upgrade-vault");
+    let (st, open_init) = api_json(
+        addr,
+        "POST",
+        "/api/vault/init",
+        &token,
+        Some(json!({
+            "path": open_vault.display().to_string(),
+            "protection": "os-disk"
+        })),
+    );
+    assert_eq!(st, 200, "{open_init}");
+    let (st, imp_old) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "apple-legacy.html",
+            "content_base64": B64.encode(apple_html.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_old}");
+    let old_sid = imp_old["result"]["source_id"].as_str().unwrap().to_string();
+    let (st, _) = api_json(addr, "GET", "/api/workspace?today=2026-11-28", &token, None);
+    assert_eq!(st, 200);
+
+    // Simulate pre-upgrade vault state (old `real-html-bilingual-2` run without `promo_schedule`, 1-phase regular sub)
+    {
+        let conn = rusqlite::Connection::open(open_vault.join("vault.db")).unwrap();
+        conn.execute(
+            "UPDATE extraction_runs SET rules_version = 'real-html-bilingual-2' WHERE source_id = ?1",
+            [&old_sid],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE extraction_attempts SET detail_json = '{\"extraction\":\"matched\",\"reason\":null}'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE candidates SET locator_json = REPLACE(locator_json, 'real-html-bilingual-3', 'real-html-bilingual-2')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM subscription_price_phases WHERE phase_order > 0", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE subscription_price_phases SET phase_kind = 'regular', starts_on = NULL, ends_on = NULL, cycle_count = NULL",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (st, ws_before) = api_json(addr, "GET", "/api/workspace?today=2026-11-28", &token, None);
+    assert_eq!(st, 200, "{ws_before}");
+    let item_before = ws_before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["source_id"] == old_sid)
+        .unwrap();
+    assert_eq!(
+        item_before["outdated_rules"], true,
+        "pre-upgrade real-html-bilingual-2 source should flag outdated_rules"
+    );
+    assert_eq!(
+        ws_before["subscriptions"][0]["phases"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (st, ws_after) = api_json(
+        addr,
+        "POST",
+        "/api/sources/reextract",
+        &token,
+        Some(json!({ "source_id": old_sid, "today": "2026-11-28" })),
+    );
+    assert_eq!(st, 200, "{ws_after}");
+    let item_after = ws_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["source_id"] == old_sid)
+        .unwrap();
+    assert_eq!(item_after["outdated_rules"], false);
+    let upgraded_sub = &ws_after["subscriptions"][0];
+    assert_eq!(
+        upgraded_sub["phases"].as_array().unwrap().len(),
+        2,
+        "{upgraded_sub}"
+    );
+    assert_eq!(upgraded_sub["phases"][0]["phase_kind"], "promo");
+    assert_eq!(upgraded_sub["phases"][0]["amount_text"], "699.99");
+    assert_eq!(upgraded_sub["phases"][0]["cycle_count"], 3);
+    assert_eq!(upgraded_sub["phases"][1]["phase_kind"], "regular");
+    assert_eq!(upgraded_sub["phases"][1]["amount_text"], "2049.99");
+    assert_eq!(upgraded_sub["phase_transition_date"], "2027-02-25");
+
+    server.stop();
+}
+
 fn extract_store_zip(bytes: &[u8], out_dir: &std::path::Path) {
     let mut pos = 0usize;
     while pos + 30 <= bytes.len() {

@@ -757,8 +757,13 @@ fn commit(
     )
     .map_err(|err| db_fail(err, "insert_run"))?;
     let published = prepared.status != "unparsed";
-    let detail_plain =
-        json!({"extraction": prepared.status, "reason": prepared.reason}).to_string();
+    let mut detail_obj = json!({"extraction": prepared.status, "reason": prepared.reason});
+    if let Some(ref promo) = hints.promo_schedule {
+        if let Some(map) = detail_obj.as_object_mut() {
+            map.insert("promo_schedule".into(), promo.to_json());
+        }
+    }
+    let detail_plain = detail_obj.to_string();
     let detail_stored = session
         .cipher
         .encrypt_field(

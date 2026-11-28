@@ -1716,16 +1716,29 @@ fn compute_run_outdated(
             if rules_version == crate::real_extract::REAL_HTML_RULES_VERSION {
                 return false;
             }
+            if matches!(
+                rules_version,
+                "real-html-bilingual-1" | "real-html-bilingual-2"
+            ) {
+                return true;
+            }
             if source_candidates.iter().any(|c| {
                 c["locator"]["rules_version"].as_str()
                     == Some(crate::real_extract::REAL_HTML_RULES_VERSION)
+                    || c["locator"]["display_version"].as_str()
+                        == Some(crate::real_extract::REAL_HTML_RULES_VERSION)
             }) {
                 return false;
             }
-            if source_candidates
-                .iter()
-                .any(|c| c["locator"]["rules_version"].as_str() == Some("real-html-bilingual-1"))
-            {
+            if source_candidates.iter().any(|c| {
+                matches!(
+                    c["locator"]["rules_version"].as_str(),
+                    Some("real-html-bilingual-1" | "real-html-bilingual-2")
+                ) || matches!(
+                    c["locator"]["display_version"].as_str(),
+                    Some("real-html-bilingual-1" | "real-html-bilingual-2")
+                )
+            }) {
                 return true;
             }
             let status = detail["extraction"].as_str().unwrap_or("");
@@ -2880,13 +2893,19 @@ fn reextract_single_source_in_session(
     )
     .map_err(|err| db_fail(err, "insert_run"))?;
 
+    let mut detail_val = outcome.detail_json.clone();
+    if let Some(ref promo) = outcome.hints.promo_schedule {
+        if let Some(map) = detail_val.as_object_mut() {
+            map.insert("promo_schedule".into(), promo.to_json());
+        }
+    }
     let enc_detail = session
         .cipher
         .encrypt_field(
             "extraction_attempts",
             &attempt_id,
             "detail_json",
-            &outcome.detail_json.to_string(),
+            &detail_val.to_string(),
         )
         .map_err(|err| crate::model::cipher_tamper_fail(err, "encrypt_attempt"))?;
     tx.execute(
@@ -8435,6 +8454,57 @@ pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, 
         std::collections::BTreeMap::new();
     let mut period_by_src: std::collections::BTreeMap<String, (Option<String>, Option<String>)> =
         std::collections::BTreeMap::new();
+    let mut promo_by_src: std::collections::BTreeMap<
+        String,
+        crate::real_extract::ExtractedPromoSchedule,
+    > = std::collections::BTreeMap::new();
+    if store::table_exists(&session.conn, "extraction_runs").unwrap_or(false)
+        && store::table_exists(&session.conn, "extraction_attempts").unwrap_or(false)
+    {
+        if let Ok(mut stmt) = session.conn.prepare(
+            "SELECT r.source_id, a.attempt_id, a.detail_json \
+             FROM extraction_runs r \
+             LEFT JOIN extraction_attempts a ON a.run_id = r.run_id \
+               AND a.attempt_no = (SELECT MAX(a2.attempt_no) FROM extraction_attempts a2 WHERE a2.run_id = r.run_id) \
+             WHERE r.extractor != 'subvault-manual' \
+             ORDER BY r.rowid DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            }) {
+                let mut seen_src: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                for row in rows.flatten() {
+                    let (sid, att_id, enc_detail) = row;
+                    if !seen_src.insert(sid.clone()) {
+                        continue;
+                    }
+                    if let (Some(aid), Some(enc)) = (att_id, enc_detail) {
+                        if let Ok(plain) = session.cipher.decrypt_field(
+                            "extraction_attempts",
+                            &aid,
+                            "detail_json",
+                            &enc,
+                        ) {
+                            if let Ok(val) = serde_json::from_str::<Value>(&plain) {
+                                if let Some(ps) = val.get("promo_schedule") {
+                                    if let Some(sched) =
+                                        crate::real_extract::ExtractedPromoSchedule::from_json(ps)
+                                    {
+                                        promo_by_src.insert(sid, sched);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for f in &facts {
         let Some(sid) = f["source_id"].as_str() else {
             continue;
@@ -8573,6 +8643,106 @@ pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, 
     let mut to_link: Vec<(String, String)> = Vec::new();
     let now = now_ms();
 
+    let phases_semantically_equal =
+        |existing: &[store::PricePhaseRow], desired: &[store::PricePhaseRow]| -> bool {
+            existing.len() == desired.len()
+                && existing.iter().zip(desired.iter()).all(|(a, b)| {
+                    a.phase_order == b.phase_order
+                        && a.phase_kind == b.phase_kind
+                        && a.amount_text == b.amount_text
+                        && a.currency == b.currency
+                        && a.starts_on == b.starts_on
+                        && a.ends_on == b.ends_on
+                        && a.cycle_count == b.cycle_count
+                })
+        };
+
+    let build_desired_phases = |sub_id: &str,
+                                group_sorted_asc: &[&store::SourceAnnotation],
+                                latest_cur: &str,
+                                latest_amt_text: &str,
+                                existing_phases: &[store::PricePhaseRow]|
+     -> Vec<store::PricePhaseRow> {
+        let mut sorted_existing = existing_phases.to_vec();
+        sorted_existing.sort_by_key(|p| p.phase_order);
+        let reuse_or_new_id = |idx: usize| -> String {
+            sorted_existing
+                .get(idx)
+                .map(|p| p.phase_id.clone())
+                .unwrap_or_else(|| {
+                    ids::random_id("sph_").unwrap_or_else(|_| format!("sph_{sub_id}_{idx}"))
+                })
+        };
+
+        let matched_promo = group_sorted_asc.iter().rev().find_map(|ann| {
+            let promo = promo_by_src.get(&ann.source_id)?;
+            if promo.intro_currency != latest_cur || promo.regular_currency != latest_cur {
+                return None;
+            }
+            // Verify this source's current adopted amount still matches the extracted intro price
+            // (so a manual human correction on the source amount never pairs with stale promo text).
+            let (src_cur, _, src_cents) = amount_by_src.get(&ann.source_id)?;
+            let src_amt_text = crate::subscriptions::cents_to_text(*src_cents);
+            if src_cur != &promo.intro_currency || src_amt_text != promo.intro_amount_text {
+                return None;
+            }
+            if latest_amt_text != promo.intro_amount_text
+                && latest_amt_text != promo.regular_amount_text
+            {
+                return None;
+            }
+            Some((*ann, promo))
+        });
+
+        if let Some((promo_ann, promo)) = matched_promo {
+            let promo_start = effective_date(promo_ann);
+            let starts_on = if promo_start.is_empty() {
+                None
+            } else {
+                Some(promo_start)
+            };
+            vec![
+                store::PricePhaseRow {
+                    phase_id: reuse_or_new_id(0),
+                    subscription_id: sub_id.to_string(),
+                    phase_order: 0,
+                    phase_kind: promo.intro_kind.clone(),
+                    amount_text: promo.intro_amount_text.clone(),
+                    currency: promo.intro_currency.clone(),
+                    starts_on,
+                    ends_on: promo.step_up_date.clone(),
+                    cycle_count: promo.intro_cycles,
+                    created_at: now,
+                },
+                store::PricePhaseRow {
+                    phase_id: reuse_or_new_id(1),
+                    subscription_id: sub_id.to_string(),
+                    phase_order: 1,
+                    phase_kind: "regular".into(),
+                    amount_text: promo.regular_amount_text.clone(),
+                    currency: promo.regular_currency.clone(),
+                    starts_on: promo.step_up_date.clone(),
+                    ends_on: None,
+                    cycle_count: None,
+                    created_at: now,
+                },
+            ]
+        } else {
+            vec![store::PricePhaseRow {
+                phase_id: reuse_or_new_id(0),
+                subscription_id: sub_id.to_string(),
+                phase_order: 0,
+                phase_kind: "regular".into(),
+                amount_text: latest_amt_text.to_string(),
+                currency: latest_cur.to_string(),
+                starts_on: None,
+                ends_on: None,
+                cycle_count: None,
+                created_at: now,
+            }]
+        }
+    };
+
     // Pass 1: Keep non-user-edited auto-subscriptions aligned with source edits/deletions
     let existing_ids: Vec<String> = sub_by_id.keys().cloned().collect();
     for sub_id in existing_ids {
@@ -8615,36 +8785,21 @@ pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, 
                 } else {
                     Some(latest_date)
                 };
-                let cur_phase_amt = phases.first().map(|p| p.amount_text.as_str());
-                let cur_phase_cur = phases.first().map(|p| p.currency.as_str());
-                if cur_phase_amt != Some(latest_amt_text.as_str())
-                    || cur_phase_cur != Some(latest_cur.as_str())
-                    || sub.anchor_date != latest_anchor
-                    || phases.len() != 1
+                let desired_phases = build_desired_phases(
+                    &sub_id,
+                    &surviving,
+                    latest_cur,
+                    &latest_amt_text,
+                    &phases,
+                );
+                if sub.anchor_date != latest_anchor
+                    || !phases_semantically_equal(&phases, &desired_phases)
                 {
                     let mut updated_sub = sub.clone();
                     updated_sub.anchor_date = latest_anchor;
                     updated_sub.updated_at = now;
-                    let pid = phases
-                        .first()
-                        .map(|p| p.phase_id.clone())
-                        .unwrap_or_else(|| {
-                            ids::random_id("sph_").unwrap_or_else(|_| format!("sph_{sub_id}"))
-                        });
-                    let updated_phases = vec![store::PricePhaseRow {
-                        phase_id: pid,
-                        subscription_id: sub_id.clone(),
-                        phase_order: 0,
-                        phase_kind: "regular".into(),
-                        amount_text: latest_amt_text,
-                        currency: latest_cur.clone(),
-                        starts_on: None,
-                        ends_on: None,
-                        cycle_count: None,
-                        created_at: now,
-                    }];
-                    sub_by_id.insert(sub_id.clone(), (updated_sub.clone(), updated_phases.clone()));
-                    to_upsert_subs.insert(sub_id.clone(), (updated_sub, updated_phases));
+                    sub_by_id.insert(sub_id.clone(), (updated_sub.clone(), desired_phases.clone()));
+                    to_upsert_subs.insert(sub_id.clone(), (updated_sub, desired_phases));
                 }
             }
         }
@@ -8715,37 +8870,59 @@ pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, 
             }
             if let Some((sub, phases)) = sub_by_id.get(&existing_id).cloned() {
                 if !sub.user_edited {
-                    let is_newer = match (&latest_anchor, &sub.anchor_date) {
-                        (Some(new_d), Some(old_d)) => new_d >= old_d,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    let new_amt = crate::subscriptions::cents_to_text(*latest_cents);
-                    if is_newer || phases.is_empty() {
-                        let mut updated_sub = sub.clone();
-                        updated_sub.anchor_date = latest_anchor.or(sub.anchor_date);
-                        updated_sub.updated_at = now;
-                        let pid = phases
-                            .first()
-                            .map(|p| p.phase_id.clone())
-                            .unwrap_or_else(|| {
-                                ids::random_id("sph_")
-                                    .unwrap_or_else(|_| format!("sph_{existing_id}"))
-                            });
-                        let updated_phases = vec![store::PricePhaseRow {
-                            phase_id: pid,
-                            subscription_id: existing_id.clone(),
-                            phase_order: 0,
-                            phase_kind: "regular".into(),
-                            amount_text: new_amt,
-                            currency: cur.clone(),
-                            starts_on: None,
-                            ends_on: None,
-                            cycle_count: None,
-                            created_at: now,
-                        }];
-                        to_upsert_subs
-                            .insert(existing_id.clone(), (updated_sub, updated_phases));
+                    let mut combined_anns: Vec<&store::SourceAnnotation> = linked_by_sub
+                        .get(&existing_id)
+                        .into_iter()
+                        .flat_map(|v| v.iter().copied())
+                        .filter(|a| !to_unlink.contains(&a.source_id))
+                        .collect();
+                    for ann in &group_anns {
+                        if !combined_anns.iter().any(|a| a.source_id == ann.source_id) {
+                            combined_anns.push(ann);
+                        }
+                    }
+                    combined_anns.sort_by(|a, b| {
+                        effective_date(a)
+                            .cmp(&effective_date(b))
+                            .then(a.source_id.cmp(&b.source_id))
+                    });
+                    let combined_latest = combined_anns
+                        .iter()
+                        .rev()
+                        .find(|a| !a.is_addon_or_prorated)
+                        .copied()
+                        .unwrap_or(latest);
+                    if let Some((comb_cur, _, comb_cents)) =
+                        amount_by_src.get(&combined_latest.source_id)
+                    {
+                        let comb_amt = crate::subscriptions::cents_to_text(*comb_cents);
+                        let comb_date = effective_date(combined_latest);
+                        let comb_anchor = if comb_date.is_empty() {
+                            None
+                        } else {
+                            Some(comb_date)
+                        };
+                        let desired_phases = build_desired_phases(
+                            &existing_id,
+                            &combined_anns,
+                            comb_cur,
+                            &comb_amt,
+                            &phases,
+                        );
+                        let next_anchor = comb_anchor.or(sub.anchor_date.clone());
+                        if sub.anchor_date != next_anchor
+                            || !phases_semantically_equal(&phases, &desired_phases)
+                        {
+                            let mut updated_sub = sub.clone();
+                            updated_sub.anchor_date = next_anchor;
+                            updated_sub.updated_at = now;
+                            sub_by_id.insert(
+                                existing_id.clone(),
+                                (updated_sub.clone(), desired_phases.clone()),
+                            );
+                            to_upsert_subs
+                                .insert(existing_id.clone(), (updated_sub, desired_phases));
+                        }
                     }
                 }
             }
@@ -8756,7 +8933,6 @@ pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, 
             let (cadence_unit, cadence_count) =
                 crate::subscriptions::cadence_from_billing_cycle(&latest.billing_cycle);
             let new_sub_id = ids::random_id("sub_").map_err(|err| io_fail(err, "random"))?;
-            let new_phase_id = ids::random_id("sph_").map_err(|err| io_fail(err, "random"))?;
             let sub_row = store::SubscriptionRow {
                 subscription_id: new_sub_id.clone(),
                 vendor: latest
@@ -8797,19 +8973,15 @@ pub fn sync_auto_subscriptions(vault: &Path, auth: &AuthInput) -> Result<usize, 
                 created_at: now,
                 updated_at: now,
             };
-            let phase_row = store::PricePhaseRow {
-                phase_id: new_phase_id,
-                subscription_id: new_sub_id.clone(),
-                phase_order: 0,
-                phase_kind: "regular".into(),
-                amount_text: crate::subscriptions::cents_to_text(*latest_cents),
-                currency: cur.clone(),
-                starts_on: None,
-                ends_on: None,
-                cycle_count: None,
-                created_at: now,
-            };
-            to_upsert_subs.insert(new_sub_id.clone(), (sub_row, vec![phase_row]));
+            let latest_amt_text = crate::subscriptions::cents_to_text(*latest_cents);
+            let desired_phases = build_desired_phases(
+                &new_sub_id,
+                &group_anns,
+                cur,
+                &latest_amt_text,
+                &[],
+            );
+            to_upsert_subs.insert(new_sub_id.clone(), (sub_row, desired_phases));
             for ann in &group_anns {
                 to_unlink.remove(&ann.source_id);
                 to_link.push((ann.source_id.clone(), new_sub_id.clone()));
