@@ -3532,11 +3532,13 @@
     };
 
     const secSelCount = state.secondarySelectedIds.size;
+    const secNonBill = secondaryItems.filter((it) => it.non_bill_likely);
     const secAllSelected = secondaryItems.length > 0 && secSelCount === secondaryItems.length;
     const secondaryHeadActions = state.secondaryBatchMode
       ? `
         <div class="stage-batch-bar">
           <span style="font-size:12px;color:var(--ink-3)">已选 <strong>${secSelCount}</strong> / ${secondaryItems.length} 项</span>
+          ${secNonBill.length > 0 ? `<button type="button" id="btn-sec-sel-nonbill" class="btn btn-soft btn-xs">勾选疑似非账单 (${secNonBill.length})</button>` : ""}
           <button type="button" id="btn-sec-toggle-all" class="btn btn-ghost btn-xs">${secAllSelected ? "取消全选" : "全选"}</button>
           <button type="button" id="btn-sec-ask-delete" class="btn btn-rose btn-xs" ${secSelCount === 0 ? "disabled" : ""}>删除已选 (${secSelCount})</button>
           <button type="button" id="btn-sec-exit-batch" class="btn btn-soft btn-xs">完成</button>
@@ -3585,6 +3587,11 @@
         state.secondarySelectedIds.clear();
         state.secondaryBatchConfirm = false;
         state.secondaryLastCheckedIdx = -1;
+        renderAssetsPane(state.workspace);
+      });
+      $("btn-sec-sel-nonbill")?.addEventListener("click", () => {
+        secNonBill.forEach((it) => state.secondarySelectedIds.add(it.source_id));
+        state.secondaryBatchConfirm = false;
         renderAssetsPane(state.workspace);
       });
       $("btn-sec-toggle-all")?.addEventListener("click", () => {
@@ -4990,6 +4997,7 @@
       }
       if (state.triageSelectedIds.size === 0) state.triageBatchConfirm = false;
       const selCount = state.triageSelectedIds.size;
+      const nonBillPending = allPending.filter((it) => it.non_bill_likely);
       const allSelected = selCount === allPending.length;
 
       const rowsHtml = allPending.map((it, idx) => {
@@ -5016,6 +5024,7 @@
               </div>
             </div>
             <div class="filing-right">
+              ${it.non_bill_likely ? `<span class="micro-pill slate">疑似非账单</span>` : ""}
               ${isSkipped ? `<span class="micro-pill slate">已跳过</span>` : ""}
               <span class="micro-pill amber">${conflicts.hasAnyConflict ? "待确认" : "缺少金额"}</span>
               <button type="button" class="btn btn-ghost btn-xs" data-tr-preview-sid="${esc(it.source_id)}">查看</button>
@@ -5044,6 +5053,7 @@
             <span style="font-size:12px;color:var(--ink-3)">已选 ${selCount} 项 · 支持 Shift 连选</span>
           </div>
           <div class="btn-row">
+            ${nonBillPending.length > 0 ? `<button type="button" id="btn-tr-batch-nonbill" class="btn btn-soft btn-sm">勾选疑似非账单 (${nonBillPending.length})</button>` : ""}
             <button type="button" id="btn-tr-batch-all" class="btn btn-ghost btn-sm">${allSelected ? "取消全选" : "全选全部"}</button>
             <button type="button" id="btn-tr-batch-delete" class="btn btn-rose btn-sm" ${selCount === 0 ? "disabled" : ""}>删除已选 (${selCount})</button>
             <button type="button" id="btn-tr-batch-exit" class="btn btn-soft btn-sm">返回逐条整理</button>
@@ -5053,6 +5063,11 @@
         <div class="batch-list">${rowsHtml}</div>
       `;
 
+      $("btn-tr-batch-nonbill")?.addEventListener("click", () => {
+        nonBillPending.forEach((it) => state.triageSelectedIds.add(it.source_id));
+        state.triageBatchConfirm = false;
+        renderTriagePane(state.workspace);
+      });
       $("btn-tr-batch-all").addEventListener("click", () => {
         if (allSelected) state.triageSelectedIds.clear();
         else allPending.forEach((it) => state.triageSelectedIds.add(it.source_id));
@@ -7724,9 +7739,14 @@
         items,
       });
       const selSet = new Set();
+      let skippedNonBill = 0;
       for (const it of items) {
         if (!it.already_synced && !(Number(it.size_bytes) > MAIL_MAX_BYTES)) {
-          selSet.add(Number(it.uid));
+          if (it.bill_class === "non_bill_likely") {
+            skippedNonBill += 1;
+          } else {
+            selSet.add(Number(it.uid));
+          }
         }
       }
       ms.selectedUidsByAccount.set(accId, selSet);
@@ -7734,11 +7754,12 @@
       ms.syncResultByAccount.delete(accId);
       const newCount = items.filter((i) => !i.already_synced && !(Number(i.size_bytes) > MAIL_MAX_BYTES)).length;
       if (!opts.batch) {
+        const skipNote = skippedNonBill > 0 ? `（已自动跳过 ${skippedNonBill} 封疑似非账单邮件，可手动勾选）` : "";
         showToast(
           items.length === 0
             ? "未检索到符合条件的邮件"
             : newCount > 0
-              ? `已预览 ${items.length} 封邮件，自动勾选 ${selSet.size} 封新邮件`
+              ? `已预览 ${items.length} 封邮件，自动勾选 ${selSet.size} 封新账单${skipNote}`
               : `共匹配 ${items.length} 封邮件，均已同步过`,
           "ok",
         );
@@ -7996,7 +8017,9 @@
         ? `<span class="micro-pill amber" title="单封邮件超过 8 MiB 上限，已禁用勾选">超过 8 MiB</span>`
         : it.already_synced
           ? `<span class="micro-pill slate">已同步</span>`
-          : `<span class="micro-pill green">新邮件</span>`;
+          : it.bill_class === "non_bill_likely"
+            ? `<span class="micro-pill slate" title="本地轻量分类器判断疑似非账单/通知邮件，默认未勾选">疑似非账单</span>`
+            : `<span class="micro-pill green">新邮件</span>`;
       return `
         <tr class="${cls}" data-mail-row-uid="${uid}" data-mail-oversized="${oversized ? "1" : "0"}">
           <td class="mail-col-chk">
@@ -8928,7 +8951,7 @@
       const selSet = getSelectedUidsFor(accId);
       const visible = getVisiblePreviewItems(accId);
       visible.forEach((it) => {
-        if (!it.already_synced && !(Number(it.size_bytes) > MAIL_MAX_BYTES)) {
+        if (!it.already_synced && !(Number(it.size_bytes) > MAIL_MAX_BYTES) && it.bill_class !== "non_bill_likely") {
           selSet.add(Number(it.uid));
         }
       });

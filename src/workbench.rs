@@ -3589,6 +3589,13 @@ fn build_workspace_snapshot_for_today(
             Some((aid, lbl)) => (Some(aid.clone()), lbl.clone()),
             None => (None, None),
         };
+        let bill_cls = crate::classifier::classify_pending_source(
+            &display_name,
+            ann.and_then(|a| a.vendor.as_deref()),
+            extraction_reason.as_deref(),
+            amount_fact.is_some(),
+            is_csv_statement,
+        );
 
         items.push(json!({
             "source_id": source_id,
@@ -3616,6 +3623,8 @@ fn build_workspace_snapshot_for_today(
             "extraction_reason": extraction_reason,
             "extraction_meta": extraction_meta,
             "outdated_rules": outdated_rules,
+            "non_bill_likely": bill_cls.is_non_bill_likely(),
+            "non_bill_reason": bill_cls.reason,
             "parent_source_id": parent_source_id,
             "parent_row_number": parent_row_number,
             "csv_provenance": csv_provenance,

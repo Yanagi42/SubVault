@@ -2643,11 +2643,18 @@ fn run_static_extractor_in_memory(
                                 .chars()
                                 .take(16_000)
                                 .collect();
-                            real = crate::real_extract::extract_real_pdf_from_pages(ocr_pages);
-                            meta.extracted_chars = ocr_chars;
+                            let ocr_real =
+                                crate::real_extract::extract_real_pdf_from_pages(ocr_pages);
+                            let ocr_found_fact = ocr_real.adopt_amount_idx.is_some()
+                                || ocr_real.adopt_period_idx.is_some()
+                                || !ocr_real.candidates.is_empty();
                             meta.ocr_used = true;
                             meta.ocr_language = Some(ocr_lang);
                             meta.ocr_text = Some(ocr_joined);
+                            if ocr_found_fact || meta.unmapped_glyph_runs == 0 {
+                                real = ocr_real;
+                                meta.extracted_chars = ocr_chars;
+                            }
                         }
                     }
                 }
@@ -6615,6 +6622,8 @@ pub struct MailPreviewEntry {
     pub message_id: Option<String>,
     pub has_pdf_attachment: bool,
     pub already_synced: bool,
+    pub bill_class: String,
+    pub bill_class_reason: Option<String>,
 }
 
 impl MailPreviewEntry {
@@ -6629,6 +6638,8 @@ impl MailPreviewEntry {
             "message_id": self.message_id,
             "has_pdf_attachment": self.has_pdf_attachment,
             "already_synced": self.already_synced,
+            "bill_class": self.bill_class,
+            "bill_class_reason": self.bill_class_reason,
         })
     }
 }
@@ -7122,6 +7133,11 @@ pub(crate) fn annotate_mail_preview_synced(
                     ))
                 });
             let already_synced = synced_uids.contains(&item.uid) || mid_synced;
+            let cls = crate::classifier::classify_mail_headers(
+                &item.from,
+                &item.subject,
+                item.has_pdf_attachment,
+            );
             MailPreviewEntry {
                 uid: item.uid,
                 size_bytes: item.size_bytes,
@@ -7132,6 +7148,8 @@ pub(crate) fn annotate_mail_preview_synced(
                 message_id: item.message_id,
                 has_pdf_attachment: item.has_pdf_attachment,
                 already_synced,
+                bill_class: cls.label.to_string(),
+                bill_class_reason: cls.reason.map(str::to_string),
             }
         })
         .collect();

@@ -1,5 +1,6 @@
 pub mod ai_assist;
 mod body;
+pub mod classifier;
 mod cli;
 mod crypto;
 mod engine;

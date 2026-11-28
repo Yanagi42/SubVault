@@ -618,11 +618,19 @@ fn extract_for_session(
                             .chars()
                             .take(16_000)
                             .collect();
-                        real = crate::real_extract::extract_real_pdf_from_pages(ocr_pages);
-                        meta.extracted_chars = ocr_chars;
+                        let ocr_real = crate::real_extract::extract_real_pdf_from_pages(ocr_pages);
+                        let ocr_found_fact = ocr_real.adopt_amount_idx.is_some()
+                            || ocr_real.adopt_period_idx.is_some()
+                            || !ocr_real.candidates.is_empty();
                         meta.ocr_used = true;
                         meta.ocr_language = Some(ocr_lang);
                         meta.ocr_text = Some(ocr_joined);
+                        // For unmapped custom-font PDFs, only override the honest
+                        // `unmapped_font_encoding` refusal when OCR actually matched facts/candidates.
+                        if ocr_found_fact || meta.unmapped_glyph_runs == 0 {
+                            real = ocr_real;
+                            meta.extracted_chars = ocr_chars;
+                        }
                     }
                 }
             }

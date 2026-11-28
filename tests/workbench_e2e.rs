@@ -2336,6 +2336,38 @@ fn promo_stepup_auto_extracts_on_import_and_reextract_without_overwriting_human_
     assert!(ai_ext["grounding"]["warnings"].as_array().unwrap().is_empty());
     mock_handle.join().unwrap();
 
+    // 10. Lightweight local non-bill classifier flags marketing/OTP pending items without touching real receipts
+    let promo_spam = "<html><body><p>Black Friday Flash Sale — Save up to 50% on everything!</p></body></html>";
+    let (st, imp_spam) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "black-friday-newsletter.html",
+            "content_base64": B64.encode(promo_spam.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_spam}");
+    let spam_sid = imp_spam["result"]["source_id"].as_str().unwrap().to_string();
+    let (st, ws_cls) = api_json(addr, "GET", "/api/workspace?today=2026-11-28", &token, None);
+    assert_eq!(st, 200, "{ws_cls}");
+    let spam_item = ws_cls["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["source_id"] == spam_sid)
+        .unwrap();
+    assert_eq!(spam_item["non_bill_likely"], true);
+    assert_eq!(spam_item["non_bill_reason"], "marketing_or_newsletter");
+    let real_item = ws_cls["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["source_id"] == old_sid)
+        .unwrap();
+    assert_eq!(real_item["non_bill_likely"], false);
+
     server.stop();
 }
 
