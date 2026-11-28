@@ -179,7 +179,10 @@
     pdf_parse_error: "该 PDF 结构暂不支持静态文字提取，原件已完整存证，请对照原件填写。",
     webmail_shell_iframe_only: "该网页仅保存了邮箱外壳（正文位于外部 iframe 中），建议在邮件客户端导出 .eml 或打印为 PDF 后再导入。",
     email_has_pdf_attachment: "该邮件正文未直接包含账单金额，但附带了 PDF 附件；建议单独保存并导入该 PDF 账单。",
-    image_no_ocr: "本地离线模式不对截图执行 OCR，请对照左侧原件快速补录。",
+    image_no_ocr: "当前环境未启用本地截图 OCR，请对照左侧原件快速补录。",
+    image_ocr_no_text: "已执行本机离线 OCR，但图片中未识别到可解析的账单文字，请对照左侧原件补录。",
+    ocr_unavailable: "当前系统未检测到可用的本机 OCR 识别引擎，请对照左侧原件补录。",
+    ocr_no_language_pack: "未检测到 Windows OCR 语言包，请在系统语言设置中启用中文或英文 OCR 后重试。",
     image_manual: "本地离线模式不对截图执行 OCR，请对照左侧原件快速补录。",
     heic_unsupported_preview: "HEIC / HEIF 照片暂不支持浏览器直接预览，原件已存证，请下载查看后补录。",
     csv_header_not_found: "未在表格前 50 行中识别到标准流水表头，请下载原件检查分隔符或编码。",
@@ -652,7 +655,10 @@
     const baseMime = (item.media_type || "").split(";")[0].trim().toLowerCase();
     if (baseMime === "text/plain" && (name.startsWith("自录-") || /-row\d+\.txt$/i.test(name))) return false;
     if (item.extraction_meta?.origin === "manual" || item.is_manual) return false;
-    if (baseMime.startsWith("image/")) return false;
+    if (baseMime.startsWith("image/")) {
+      return Boolean(state.bootstrap?.features?.ocr_available)
+        && ["image/png", "image/jpeg", "image/webp", "image/bmp", "image/gif", "image/tiff"].includes(baseMime);
+    }
     return true;
   }
 
@@ -5213,7 +5219,7 @@
       <div class="btn-row">
         <button type="button" id="btn-triage-redact" class="btn btn-soft btn-sm">脱敏导出</button>
         <button type="button" id="btn-triage-dl-raw" class="btn btn-soft btn-sm">下载原件</button>
-        ${hasRichPreview && !isImage && !isHeic ? `<button type="button" id="btn-triage-toggle-text" class="btn btn-ghost btn-sm">查看纯文本</button>` : ""}
+        ${hasRichPreview && (!isImage || state.bootstrap?.features?.ocr_available) && !isHeic ? `<button type="button" id="btn-triage-toggle-text" class="btn btn-ghost btn-sm">${isImage ? "查看 OCR 文字" : "查看纯文本"}</button>` : ""}
       </div>
     `;
 

@@ -63,6 +63,9 @@ pub struct PdfExtractionMeta {
     pub decrypted_empty_password: bool,
     pub skipped_bad_xobjects: usize,
     pub diagnostic_reason: Option<&'static str>,
+    pub ocr_used: bool,
+    pub ocr_language: Option<String>,
+    pub ocr_text: Option<String>,
 }
 
 #[derive(Clone, Debug)]

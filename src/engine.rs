@@ -1756,6 +1756,7 @@ fn compute_run_outdated(
         }
         "subvault-fragment" => true,
         "subvault-text" => rules_version != REAL_TEXT_RULES_VERSION,
+        "subvault-ocr" => rules_version != crate::real_extract::REAL_OCR_RULES_VERSION,
         "subvault-xml" => rules_version != REAL_XML_RULES_VERSION,
         _ => false,
     }
@@ -2203,6 +2204,93 @@ pub fn submit_fapiao_xml(req: RealTextRequest) -> Report {
     }
 }
 
+/// Imports a raster receipt image (`.png`/`.jpg`/`.webp`/`.bmp`/`.gif`/`.tiff`), preserving
+/// the raw bytes and running local WinRT OCR extraction on Windows when available.
+pub fn submit_real_image(req: ImportRequest) -> Report {
+    let vault = req.vault.clone();
+    let command_id = req.command_id.clone();
+    let auth = req.auth.clone();
+    let imp = import_file(req);
+    if imp.code != EXIT_OK {
+        return imp;
+    }
+    let mut body = imp.body;
+    let reused = body["storage_reused"].as_bool().unwrap_or(false)
+        || body["outcome"].as_str() == Some("AlreadyPreserved");
+    if reused || !crate::ocr::is_available() {
+        return Report {
+            code: EXIT_OK,
+            body,
+        };
+    }
+    let source_id = body["source_id"].as_str().unwrap_or("").to_string();
+    if !is_prefixed_id(&source_id, "src_") {
+        return Report {
+            code: EXIT_OK,
+            body,
+        };
+    }
+    if let Ok(session) = open_real_session(&vault, &auth) {
+        if let Ok(summary) = reextract_single_source_in_session(&session, &source_id, &command_id) {
+            if let Some(map) = body.as_object_mut() {
+                for key in [
+                    "extraction",
+                    "reason",
+                    "rules_version",
+                    "candidate_ids",
+                    "facts",
+                ] {
+                    if let Some(v) = summary.get(key) {
+                        map.insert(key.into(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    Report {
+        code: EXIT_OK,
+        body,
+    }
+}
+
+/// Reads cached encrypted OCR text from the latest extraction attempt of a source, if any.
+pub(crate) fn read_cached_ocr_text(
+    path: &Path,
+    source_id: &str,
+    auth: &AuthInput,
+) -> Option<String> {
+    if !is_prefixed_id(source_id, "src_") {
+        return None;
+    }
+    let (conn, _, _, cipher) = open_readonly_unlocked(path, auth).ok()?;
+    if !store::table_exists(&conn, "extraction_runs").unwrap_or(false)
+        || !store::table_exists(&conn, "extraction_attempts").unwrap_or(false)
+    {
+        return None;
+    }
+    let (aid, enc): (String, String) = conn
+        .query_row(
+            "SELECT a.attempt_id, a.detail_json \
+             FROM extraction_runs r \
+             JOIN extraction_attempts a ON a.run_id = r.run_id \
+               AND a.attempt_no = (SELECT MAX(a2.attempt_no) FROM extraction_attempts a2 WHERE a2.run_id = r.run_id) \
+             WHERE r.source_id = ?1 AND r.extractor != 'subvault-manual' \
+             ORDER BY r.rowid DESC LIMIT 1",
+            [source_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let plain = cipher
+        .decrypt_field("extraction_attempts", &aid, "detail_json", &enc)
+        .ok()?;
+    let val: Value = serde_json::from_str(&plain).ok()?;
+    val.get("ocr_text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StructuredFileKind {
     PlainText,
@@ -2529,8 +2617,40 @@ fn run_static_extractor_in_memory(
     // 1. PDF
     if base_mt == "application/pdf" || lower.ends_with(".pdf") || has_pdf_magic(bytes) {
         match crate::pdf_parse::extract_pages_with_meta(bytes) {
-            Ok((pages, meta)) => {
+            Ok((pages, mut meta)) => {
                 let mut real = crate::real_extract::extract_real_pdf_from_pages(pages);
+                if meta.extracted_chars == 0
+                    && (meta.has_image_xobjects || meta.unmapped_glyph_runs > 0)
+                    && crate::ocr::is_available()
+                {
+                    if let Ok((ocr_pages, ocr_lang)) = crate::ocr::ocr_scanned_pdf_bytes(
+                        bytes,
+                        crate::ocr::DEFAULT_MAX_OCR_PDF_PAGES,
+                    ) {
+                        let ocr_chars: usize = ocr_pages
+                            .iter()
+                            .flat_map(|(_, ls)| ls.iter())
+                            .map(|l| l.chars().count())
+                            .sum();
+                        if ocr_chars > 0 {
+                            let ocr_joined: String = ocr_pages
+                                .iter()
+                                .map(|(p, ls)| {
+                                    format!("--- 第 {p} 页 (OCR) ---\n{}", ls.join("\n"))
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n")
+                                .chars()
+                                .take(16_000)
+                                .collect();
+                            real = crate::real_extract::extract_real_pdf_from_pages(ocr_pages);
+                            meta.extracted_chars = ocr_chars;
+                            meta.ocr_used = true;
+                            meta.ocr_language = Some(ocr_lang);
+                            meta.ocr_text = Some(ocr_joined);
+                        }
+                    }
+                }
                 if real.status == "no_match"
                     && real.candidates.is_empty()
                     && real.reason.is_none_or(|r| r == "no_matching_lines")
@@ -2548,7 +2668,7 @@ fn run_static_extractor_in_memory(
                         real.reason = Some("no_matching_lines");
                     }
                 }
-                let detail_json = json!({
+                let mut detail_json = json!({
                     "extraction": real.status,
                     "reason": real.reason,
                     "rules_version": crate::real_extract::REAL_RULES_VERSION,
@@ -2559,6 +2679,18 @@ fn run_static_extractor_in_memory(
                     "decrypted_empty_password": meta.decrypted_empty_password,
                     "skipped_bad_xobjects": meta.skipped_bad_xobjects,
                 });
+                if meta.ocr_used {
+                    if let Some(map) = detail_json.as_object_mut() {
+                        map.insert("ocr_used".into(), json!(true));
+                        map.insert("ocr_engine".into(), json!("windows-winrt-ocr"));
+                        if let Some(ref lang) = meta.ocr_language {
+                            map.insert("ocr_language".into(), json!(lang));
+                        }
+                        if let Some(ref txt) = meta.ocr_text {
+                            map.insert("ocr_text".into(), json!(txt));
+                        }
+                    }
+                }
                 return Ok(ReextractOutcome {
                     extractor: "subvault-pdf",
                     normalization: "pdf-layout-2",
@@ -2776,6 +2908,88 @@ fn run_static_extractor_in_memory(
             adopt_period_idx: real.adopt_period_idx,
             hints: real.hints,
         });
+    }
+
+    // 8. Raster receipt images via offline native OCR (Windows WinRT `Windows.Media.Ocr`)
+    let is_ocr_image = matches!(
+        base_mt.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/bmp" | "image/gif" | "image/tiff"
+    ) || [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    if is_ocr_image {
+        match crate::ocr::ocr_image_bytes(bytes) {
+            Ok(outcome) => {
+                let ocr_chars = outcome.char_count();
+                let ocr_text: String = outcome.joined_text().chars().take(16_000).collect();
+                let mut real = if ocr_chars > 0 {
+                    crate::real_extract::extract_real_ocr_lines(&outcome.lines)
+                } else {
+                    crate::real_extract::RealBillExtraction {
+                        status: "no_match",
+                        reason: Some("image_ocr_no_text"),
+                        page_count: 1,
+                        candidates: Vec::new(),
+                        adopt_amount_idx: None,
+                        adopt_period_idx: None,
+                        hints: crate::real_extract::ExtractedHints::default(),
+                    }
+                };
+                if ocr_chars == 0 {
+                    real.reason = Some("image_ocr_no_text");
+                }
+                let mut detail_json = json!({
+                    "extraction": real.status,
+                    "reason": real.reason,
+                    "rules_version": crate::real_extract::REAL_OCR_RULES_VERSION,
+                    "ocr_used": true,
+                    "ocr_engine": "windows-winrt-ocr",
+                    "ocr_language": outcome.language,
+                    "ocr_chars": ocr_chars,
+                });
+                if !ocr_text.is_empty() {
+                    if let Some(map) = detail_json.as_object_mut() {
+                        map.insert("ocr_text".into(), json!(ocr_text));
+                    }
+                }
+                return Ok(ReextractOutcome {
+                    extractor: "subvault-ocr",
+                    normalization: "ocr-winrt-1",
+                    join_version: "ocr-lines-1",
+                    rules_version: crate::real_extract::REAL_OCR_RULES_VERSION,
+                    role: "user_provided_image",
+                    extraction_status: real.status,
+                    reason: real.reason,
+                    detail_json,
+                    candidates: real.candidates,
+                    adopt_amount_idx: real.adopt_amount_idx,
+                    adopt_period_idx: real.adopt_period_idx,
+                    hints: real.hints,
+                });
+            }
+            Err(reason) => {
+                let detail_json = json!({
+                    "extraction": "unsupported",
+                    "reason": reason,
+                    "rules_version": crate::real_extract::REAL_OCR_RULES_VERSION,
+                    "ocr_used": false,
+                });
+                return Ok(ReextractOutcome {
+                    extractor: "subvault-ocr",
+                    normalization: "ocr-winrt-1",
+                    join_version: "ocr-lines-1",
+                    rules_version: crate::real_extract::REAL_OCR_RULES_VERSION,
+                    role: "user_provided_image",
+                    extraction_status: "unsupported",
+                    reason: Some(reason),
+                    detail_json,
+                    candidates: Vec::new(),
+                    adopt_amount_idx: None,
+                    adopt_period_idx: None,
+                    hints: crate::real_extract::ExtractedHints::default(),
+                });
+            }
+        }
     }
 
     Err(Fail::new(

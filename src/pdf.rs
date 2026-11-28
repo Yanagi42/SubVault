@@ -595,10 +595,39 @@ fn extract_for_session(
     }
     let (mut strict, pages_res) = pdf_parse::extract_strict_and_pages_with_meta(bytes);
     let (mut real, mut meta) = match pages_res {
-        Ok((pages, meta)) => (
-            crate::real_extract::extract_real_pdf_from_pages(pages),
-            meta,
-        ),
+        Ok((pages, mut meta)) => {
+            let mut real = crate::real_extract::extract_real_pdf_from_pages(pages);
+            if meta.extracted_chars == 0
+                && (meta.has_image_xobjects || meta.unmapped_glyph_runs > 0)
+                && crate::ocr::is_available()
+            {
+                if let Ok((ocr_pages, ocr_lang)) =
+                    crate::ocr::ocr_scanned_pdf_bytes(bytes, crate::ocr::DEFAULT_MAX_OCR_PDF_PAGES)
+                {
+                    let ocr_chars: usize = ocr_pages
+                        .iter()
+                        .flat_map(|(_, ls)| ls.iter())
+                        .map(|l| l.chars().count())
+                        .sum();
+                    if ocr_chars > 0 {
+                        let ocr_joined: String = ocr_pages
+                            .iter()
+                            .map(|(p, ls)| format!("--- 第 {p} 页 (OCR) ---\n{}", ls.join("\n")))
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                            .chars()
+                            .take(16_000)
+                            .collect();
+                        real = crate::real_extract::extract_real_pdf_from_pages(ocr_pages);
+                        meta.extracted_chars = ocr_chars;
+                        meta.ocr_used = true;
+                        meta.ocr_language = Some(ocr_lang);
+                        meta.ocr_text = Some(ocr_joined);
+                    }
+                }
+            }
+            (real, meta)
+        }
         Err(reason) => {
             let m = pdf_parse::PdfExtractionMeta {
                 diagnostic_reason: Some(reason),
@@ -856,6 +885,18 @@ fn commit(
             "decrypted_empty_password": meta.decrypted_empty_password,
             "skipped_bad_xobjects": meta.skipped_bad_xobjects
         });
+        if meta.ocr_used {
+            if let Some(map) = detail_obj.as_object_mut() {
+                map.insert("ocr_used".into(), json!(true));
+                map.insert("ocr_engine".into(), json!("windows-winrt-ocr"));
+                if let Some(ref lang) = meta.ocr_language {
+                    map.insert("ocr_language".into(), json!(lang));
+                }
+                if let Some(ref txt) = meta.ocr_text {
+                    map.insert("ocr_text".into(), json!(txt));
+                }
+            }
+        }
         if let Some(ref promo) = hints.promo_schedule {
             if let Some(map) = detail_obj.as_object_mut() {
                 map.insert("promo_schedule".into(), promo.to_json());

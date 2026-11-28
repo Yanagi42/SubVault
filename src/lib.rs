@@ -14,6 +14,7 @@ mod lockfile;
 pub mod mail_imap;
 pub mod mime;
 mod model;
+pub mod ocr;
 mod pdf_parse;
 mod platform;
 mod real_extract;

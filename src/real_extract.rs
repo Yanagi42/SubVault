@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 
 pub const REAL_RULES_VERSION: &str = "real-bilingual-2";
 pub const REAL_HTML_RULES_VERSION: &str = "real-html-bilingual-3";
+pub const REAL_OCR_RULES_VERSION: &str = "real-ocr-bilingual-1";
 #[allow(dead_code)]
 pub const REAL_CSV_RULES_VERSION: &str = "real-csv-bilingual-1";
 pub const MAX_REAL_HTML_BYTES: u64 = 8 * 1024 * 1024;
@@ -381,6 +382,28 @@ pub fn extract_real_text_bytes(bytes: &[u8]) -> RealBillExtraction {
         };
     };
     extract_from_plain_text(&decoded, None, REAL_RULES_VERSION)
+}
+
+/// Extracts billing facts and metadata hints from local OCR lines (images / screenshots).
+pub fn extract_real_ocr_lines(raw_lines: &[String]) -> RealBillExtraction {
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    for (idx, raw) in raw_lines.iter().enumerate() {
+        let trimmed = crate::html_dom::collapse_ws(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        lines.push(RealLine {
+            locator: json!({
+                "kind": "ocr_real_line",
+                "rules_version": REAL_OCR_RULES_VERSION,
+                "line_no": idx + 1,
+                "excerpt": trimmed,
+            }),
+            text: trimmed,
+        });
+    }
+    let ctx = DocContext::default();
+    extract_from_lines_with_ctx(&lines, 1, REAL_OCR_RULES_VERSION, &ctx)
 }
 
 fn extract_from_plain_text(

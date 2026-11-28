@@ -2272,6 +2272,8 @@ fn api_bootstrap(state: &ServerState) -> HttpResponse {
             "features": {
                 "reextract": true,
                 "mail_sync": true,
+                "ocr_available": crate::ocr::is_available(),
+                "ocr_languages": crate::ocr::available_languages(),
             },
         }),
     )
@@ -4061,7 +4063,7 @@ fn import_single_bytes(
         })
     } else {
         let media_type = guess_media_type(&lower, bytes);
-        engine::import_file(engine::ImportRequest {
+        let req = engine::ImportRequest {
             vault: active.path.clone(),
             command_id: cmd_id,
             batch_id,
@@ -4070,7 +4072,20 @@ fn import_single_bytes(
             display_name: Some(filename.to_string()),
             auth: auth.clone(),
             hooks: Hooks::default(),
-        })
+        };
+        if matches!(
+            media_type,
+            "image/png"
+                | "image/jpeg"
+                | "image/webp"
+                | "image/bmp"
+                | "image/gif"
+                | "image/tiff"
+        ) {
+            engine::submit_real_image(req)
+        } else {
+            engine::import_file(req)
+        }
     };
 
     drop(tmp_guard);
@@ -5137,7 +5152,11 @@ fn api_source_text(state: &ServerState, source_id: &str) -> HttpResponse {
                                 }
                             }
                             if !has_any_text || meta.extracted_chars == 0 {
-                                if meta.unmapped_glyph_runs > 0 {
+                                if let Some(cached) =
+                                    engine::read_cached_ocr_text(&active.path, source_id, &active.auth())
+                                {
+                                    ("pdf_ocr_text", cached, None)
+                                } else if meta.unmapped_glyph_runs > 0 {
                                     (
                                         "pdf_empty",
                                         "该 PDF 包含未映射的自定义字体编码，静态解析无法直接还原文字。原件已完整存证，请在左侧查看原版 PDF 并手动补录。".to_string(),
@@ -5288,7 +5307,31 @@ fn api_source_text(state: &ServerState, source_id: &str) -> HttpResponse {
                         ("xml_text", decoded.chars().take(16_000).collect(), None)
                     }
                 } else if base_mt.starts_with("image/") {
-                    ("image", String::new(), None)
+                    if let Some(cached) =
+                        engine::read_cached_ocr_text(&active.path, source_id, &active.auth())
+                    {
+                        ("ocr_text", cached, None)
+                    } else if matches!(
+                        base_mt.as_str(),
+                        "image/png"
+                            | "image/jpeg"
+                            | "image/webp"
+                            | "image/bmp"
+                            | "image/gif"
+                            | "image/tiff"
+                    ) && crate::ocr::is_available()
+                    {
+                        match crate::ocr::ocr_image_bytes(&bytes) {
+                            Ok(outcome) if outcome.char_count() > 0 => (
+                                "ocr_text",
+                                outcome.joined_text().chars().take(16_000).collect(),
+                                None,
+                            ),
+                            _ => ("image", String::new(), None),
+                        }
+                    } else {
+                        ("image", String::new(), None)
+                    }
                 } else if base_mt == "text/plain" || lower.ends_with(".txt") {
                     let (decoded, _) = engine::csv_ingest::statement::decode_csv_bytes(&bytes);
                     ("plain_text", decoded.chars().take(16_000).collect(), None)
