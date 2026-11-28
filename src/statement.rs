@@ -1160,6 +1160,7 @@ fn extract_header_currency(raw: &str) -> Option<&'static str> {
                     "€" => return Some("EUR"),
                     "£" => return Some("GBP"),
                     "円" => return Some("JPY"),
+                    "₺" | "里拉" | "土耳其里拉" => return Some("TRY"),
                     _ => {}
                 }
             }
@@ -2044,6 +2045,7 @@ const CURRENCY_SYMBOLS: &[(&str, &str)] = &[
     ("¥", "CNY"),
     ("￥", "CNY"),
     ("₩", "KRW"),
+    ("₺", "TRY"),
 ];
 
 struct ParsedCsvAmount {
@@ -2138,9 +2140,10 @@ fn parse_csv_amount(
         }
     }
 
-    // Sign AFTER prefix ISO code: `USD -20.00`, `EUR -10,99`
+    // Sign AFTER prefix ISO code: `USD -20.00`, `EUR -10,99`, `TRY -199.99`
     if let Some((code, after_code)) = strip_leading_iso(s) {
-        let after_ws = after_code.trim_start_matches([' ', ':', '：', '$', '¥', '￥', '€', '£']);
+        let after_ws =
+            after_code.trim_start_matches([' ', ':', '：', '$', '¥', '￥', '€', '£', '₺']);
         if let Some(rest) = after_ws
             .strip_prefix('-')
             .or_else(|| after_ws.strip_prefix('\u{2212}'))
@@ -2209,10 +2212,23 @@ fn take_number_prefix(s: &str) -> Option<(&str, &str)> {
 }
 
 fn strip_leading_iso(s: &str) -> Option<(&'static str, &str)> {
+    if let Some(rest) = s.strip_prefix("TL") {
+        if rest
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            return Some(("TRY", rest));
+        }
+    }
     if s.len() < 3 || !s.is_char_boundary(3) {
         return None;
     }
-    let code = normalize_currency(&s[..3])?;
+    let prefix = &s[..3];
+    if prefix.eq_ignore_ascii_case("TRY") && prefix != "TRY" {
+        return None;
+    }
+    let code = normalize_currency(prefix)?;
     let rest = &s[3..];
     if rest
         .chars()
@@ -2639,5 +2655,32 @@ mod tests {
         assert_eq!(h3.billing_cycle.as_deref(), Some("monthly"));
         // Generic channel label "商户消费" skipped -> general domain inference kicks in
         assert_eq!(h3.category.as_deref(), Some("AI 工具"));
+    }
+
+    #[test]
+    fn parses_turkish_lira_statement_amounts_symbols_and_headers() {
+        let tr_csv = "Date,Merchant,Description,Amount,Currency\n\
+                      2026-10-05,Apple Turkey,iCloud+ 2TB,\"-199,99 TL\",TL\n\
+                      2026-10-12,Spotify Turkey,Premium Individual,\"₺-59,99\",\n\
+                      2026-10-18,YouTube Turkey,Premium Monthly,TRY -79.99,\n";
+        let res = parse_csv_statement(tr_csv.as_bytes());
+        assert_eq!(res.transactions.len(), 3);
+        assert_eq!(res.transactions[0].currency, "TRY");
+        assert_eq!(res.transactions[0].amount_text, "199.99");
+        assert_eq!(res.transactions[0].direction, "expense");
+        assert_eq!(res.transactions[1].currency, "TRY");
+        assert_eq!(res.transactions[1].amount_text, "59.99");
+        assert_eq!(res.transactions[1].direction, "expense");
+        assert_eq!(res.transactions[2].currency, "TRY");
+        assert_eq!(res.transactions[2].amount_text, "79.99");
+        assert_eq!(res.transactions[2].direction, "expense");
+
+        let hdr_csv = "sep=;\n\
+                       Date;Merchant;Amount (₺);Direction\n\
+                       2026-10-20;Netflix TR;229,99;expense\n";
+        let h_res = parse_csv_statement(hdr_csv.as_bytes());
+        assert_eq!(h_res.transactions.len(), 1);
+        assert_eq!(h_res.transactions[0].currency, "TRY");
+        assert_eq!(h_res.transactions[0].amount_text, "229.99");
     }
 }

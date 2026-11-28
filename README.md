@@ -38,7 +38,7 @@ Subscription plans sit in their own encrypted tables (`subscriptions` and `subsc
 - **Proactive Radar:** Surfaces 7-day trial expirations, 14-day promo price step-ups, 7-day upcoming renewals, unexpected price hikes, hardware warranties, pending reimbursements, and real SHA-256 integrity failures.
 
 ### 2. Unified Currency Analytics Without Altering Original Receipts
-Every vault stores its own encrypted base currency (default `CNY`) and editable offline reference rates across 12 currencies (`CNY`, `USD`, `EUR`, `GBP`, `JPY`, `HKD`, `CAD`, `AUD`, `SGD`, `TWD`, `KRW`, `CHF`). Overview totals, Calendar projections, subscription-scoped Insights (with an "exclude reimbursed" toggle so one-off hardware purchases do not distort recurring trends), and the 12-month Cancellation Simulator normalize into one readable headline with an expandable original-currency breakdown. Raw receipts in the Evidence Drawer and every exported file always stay in exact original currencies.
+Every vault stores its own encrypted base currency (default `CNY`) and editable offline reference rates across 13 currencies (`CNY`, `USD`, `EUR`, `GBP`, `JPY`, `HKD`, `CAD`, `AUD`, `SGD`, `TWD`, `KRW`, `CHF`, `TRY`). Overview totals, Calendar projections, subscription-scoped Insights (with an "exclude reimbursed" toggle so one-off hardware purchases do not distort recurring trends), and the 12-month Cancellation Simulator normalize into one readable headline with an expandable original-currency breakdown. Raw receipts in the Evidence Drawer and every exported file always stay in exact original currencies.
 
 ### 3. Local Multi-Format Parsing & Read-Only Multi-Mailbox IMAP
 Pure-Rust static extractors run locally with bounded memory and no embedded browser or JavaScript engine:

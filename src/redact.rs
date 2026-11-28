@@ -2877,9 +2877,12 @@ fn match_date(s: &str, start: usize) -> Option<(usize, &'static str)> {
 fn match_currency_amount(s: &str, start: usize) -> Option<(&str, &str, &str, usize)> {
     const CODES: &[&str] = &[
         "USD", "EUR", "GBP", "JPY", "CNY", "RMB", "HKD", "CAD", "AUD", "SGD", "CHF", "TWD", "KRW",
+        "TRY", "TL",
     ];
-    const SYMBOLS: &[&str] = &["US$", "HK$", "CA$", "AU$", "NT$", "$", "€", "£", "¥", "￥"];
-    const SUFFIX_SYMBOLS: &[&str] = &["元", "€", "$", "£", "¥", "￥"];
+    const SYMBOLS: &[&str] = &[
+        "US$", "HK$", "CA$", "AU$", "NT$", "$", "€", "£", "¥", "￥", "₩", "₺",
+    ];
+    const SUFFIX_SYMBOLS: &[&str] = &["元", "€", "$", "£", "¥", "￥", "₩", "₺"];
 
     let bytes = s.as_bytes();
     let prev_alnum = start > 0 && bytes[start - 1].is_ascii_alphanumeric();
@@ -2896,6 +2899,26 @@ fn match_currency_amount(s: &str, start: usize) -> Option<(&str, &str, &str, usi
             {
                 let p = skip_inline_spaces(tail, code.len());
                 if let Some((num_end, num_slice)) = scan_money_number(&tail[p..]) {
+                    if *code == "TRY" && !num_slice.contains('.') && !num_slice.contains(',') {
+                        let rest = tail[p + num_end..].trim_start();
+                        let wlen = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                        let w = rest[..wlen].to_ascii_lowercase();
+                        if matches!(
+                            w.as_str(),
+                            "day"
+                                | "days"
+                                | "week"
+                                | "weeks"
+                                | "month"
+                                | "months"
+                                | "year"
+                                | "years"
+                                | "free"
+                                | "for"
+                        ) {
+                            continue;
+                        }
+                    }
                     let prefix = &tail[..p];
                     return Some((prefix, num_slice, "", start + p + num_end));
                 }
@@ -3856,7 +3879,8 @@ mod tests {
             "Labels: in_memory sub_total re_authentication\n",
             "Registration: DE123456789 FRXX123456789 GB123456789 IE1A23456B NL123456789B01 ESA1234567B IT12345678901\n",
             "Dates: 15 Oct 2026, 3 November 2026, 2026.05.01, 2026.10.15, 1985-04-20\n",
-            "Prices: 10,00 €, 19,99 €, 20.00 $, 15.00 £, 98.00元, 98元\n",
+            "Prices: 10,00 €, 19,99 €, 20.00 $, 15.00 £, 98.00元, 98元, ₺199,99, 149.99 TL, TRY 249.00\n",
+            "Promo: Try 7 days free / TRY 30 DAYS FREE\n",
             "Qty: Item 1 $9.99\n",
         );
 
@@ -3868,6 +3892,7 @@ mod tests {
             out.contains("Labels: in_memory sub_total re_authentication"),
             "{out}"
         );
+        assert!(out.contains("Promo: Try 7 days free / TRY 30 DAYS FREE"), "{out}");
         assert!(out.contains("Registration: [REDACTED_ID_"), "{out}");
         assert!(out.contains("Qty: Item 1 $[AMOUNT_"), "{out}");
         assert!(out.contains("[DATE_TEXT_"), "{out}");
@@ -3876,6 +3901,12 @@ mod tests {
         assert!(out.contains("] $"), "{out}");
         assert!(out.contains("] £"), "{out}");
         assert!(out.contains("]元"), "{out}");
+        assert!(out.contains("₺[AMOUNT_"), "{out}");
+        assert!(out.contains("] TL"), "{out}");
+        assert!(out.contains("TRY [AMOUNT_"), "{out}");
+        assert!(!out.contains("199,99"), "{out}");
+        assert!(!out.contains("149.99"), "{out}");
+        assert!(!out.contains("249.00"), "{out}");
 
         for secret in [
             "550e8400-e29b-41d4-a716-446655440000",

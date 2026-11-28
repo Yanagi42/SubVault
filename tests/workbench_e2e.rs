@@ -1397,6 +1397,7 @@ fn workbench_1b_2a_4a_subscriptions_phased_pricing_preferences_today_and_integri
     );
     assert_eq!(pref_get["preferences"]["fx_reference_date"], "2026-11");
     assert!((pref_get["preferences"]["fx_rates"]["USD"].as_f64().unwrap() - 7.25).abs() < 1e-6);
+    assert!((pref_get["preferences"]["fx_rates"]["TRY"].as_f64().unwrap() - 0.131).abs() < 1e-6);
 
     let (st, pref_save) = api_json(
         addr,

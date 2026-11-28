@@ -3770,6 +3770,7 @@ fn glyph_name_to_str(name: &str) -> Option<String> {
         "asciitilde" => Some("~"),
         "Euro" | "euro" => Some("€"),
         "sterling" => Some("£"),
+        "liraTurkish" | "turkishlira" => Some("₺"),
         "yen" => Some("¥"),
         "cent" => Some("¢"),
         "currency" => Some("¤"),
@@ -4799,6 +4800,8 @@ fn looks_like_scalar_value(text: &str) -> bool {
         || t.starts_with('￥')
         || t.starts_with('€')
         || t.starts_with('£')
+        || t.starts_with('₺')
+        || t.starts_with("TRY ")
         || low.starts_with("usd ")
         || low.starts_with("cny ")
         || low.starts_with("eur ")

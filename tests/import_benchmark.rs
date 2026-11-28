@@ -2774,14 +2774,22 @@ fn real_world_workbench_c6_and_track_e1_to_e4() {
     let (st, _) = wb_http(addr, "GET", "/api/bootstrap", None, None);
     assert_eq!(st, 401, "missing token must return 401");
 
-    // Bootstrap features + 12 currencies check
+    // Bootstrap features + 13 currencies check (including TRY)
     let (st, boot) = wb_json(addr, "GET", "/api/bootstrap", &tok, None);
     assert_eq!(st, 200, "{boot}");
     assert_eq!(boot["features"]["reextract"], true, "{boot}");
     assert_eq!(
         boot["currencies"].as_array().map(|a| a.len()),
-        Some(12),
-        "must advertise all 12 currencies: {boot}"
+        Some(13),
+        "must advertise all 13 currencies: {boot}"
+    );
+    assert!(
+        boot["currencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "TRY"),
+        "must include TRY in supported currencies: {boot}"
     );
 
     // Init passphrase-encrypted Format 6 vault (enables E4 zero-plaintext disk verification)

@@ -1993,6 +1993,7 @@ pub fn default_fx_rates_to_cny() -> std::collections::BTreeMap<String, f64> {
         ("TWD", 0.225),
         ("KRW", 0.0052),
         ("CHF", 8.20),
+        ("TRY", 0.131),
     ] {
         m.insert(cur.to_string(), rate);
     }

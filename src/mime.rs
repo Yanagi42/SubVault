@@ -351,6 +351,8 @@ fn select_best_html_part(parts: &[String], is_mhtml: bool) -> Option<String> {
                 || l.text.contains('￥')
                 || l.text.contains('€')
                 || l.text.contains('£')
+                || l.text.contains('₩')
+                || l.text.contains('₺')
         }) {
             score += 300;
         }

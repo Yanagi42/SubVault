@@ -129,15 +129,15 @@
 
   const CURRENCY_SYMBOLS = {
     CNY: "¥", USD: "$", EUR: "€", GBP: "£", JPY: "JP¥", HKD: "HK$",
-    CAD: "CA$", AUD: "AU$", SGD: "S$", TWD: "NT$", KRW: "₩", CHF: "CHF ",
+    CAD: "CA$", AUD: "AU$", SGD: "S$", TWD: "NT$", KRW: "₩", CHF: "CHF ", TRY: "₺",
   };
 
   const CURRENCY_NAMES = {
     CNY: "人民币", USD: "美元", EUR: "欧元", GBP: "英镑", JPY: "日元", HKD: "港币",
-    CAD: "加元", AUD: "澳元", SGD: "新元", TWD: "新台币", KRW: "韩元", CHF: "瑞士法郎",
+    CAD: "加元", AUD: "澳元", SGD: "新元", TWD: "新台币", KRW: "韩元", CHF: "瑞士法郎", TRY: "土耳其里拉",
   };
 
-  const FX_CURRENCIES = ["CNY", "USD", "EUR", "GBP", "JPY", "HKD", "CAD", "AUD", "SGD", "TWD", "KRW", "CHF"];
+  const FX_CURRENCIES = ["CNY", "USD", "EUR", "GBP", "JPY", "HKD", "CAD", "AUD", "SGD", "TWD", "KRW", "CHF", "TRY"];
   // 静态本地参考汇率（1 单位外币约合人民币 CNY；纯离线估算，绝不联网，可由用户自定义）
   const DEFAULT_FX_RATES_TO_CNY = {
     CNY: 1,
@@ -152,6 +152,7 @@
     TWD: 0.225,
     KRW: 0.0052,
     CHF: 8.20,
+    TRY: 0.131,
   };
   const FX_TARGET_STORE_KEY = "subvault_fx_target_v1";
   const FX_RATES_STORE_KEY = "subvault_fx_rates_v1";
@@ -654,8 +655,8 @@
     s = s.replace(/[\u00a0\s]+/g, "");
     s = s.replace(/^(?:≈|约)+/u, "");
     // 去掉前缀或后缀币种代码与符号
-    s = s.replace(/^(?:US\$|HK\$|CA\$|AU\$|NT\$|JP¥|CN¥|S\$|RMB|CNY|USD|EUR|GBP|JPY|HKD|CAD|AUD|SGD|TWD|KRW|CHF|[¥￥$€£₩])+/i, "");
-    s = s.replace(/(?:RMB|CNY|USD|EUR|GBP|JPY|HKD|CAD|AUD|SGD|TWD|KRW|CHF|[¥￥$€£₩元圆块])+$/i, "");
+    s = s.replace(/^(?:US\$|HK\$|CA\$|AU\$|NT\$|JP¥|CN¥|S\$|RMB|CNY|USD|EUR|GBP|JPY|HKD|CAD|AUD|SGD|TWD|KRW|CHF|TRY|TL|[¥￥$€£₩₺])+/i, "");
+    s = s.replace(/(?:土耳其里拉|里拉|RMB|CNY|USD|EUR|GBP|JPY|HKD|CAD|AUD|SGD|TWD|KRW|CHF|TRY|TL|[¥￥$€£₩₺元圆块])+$/i, "");
     // 全角逗号转半角
     s = s.replace(/，/g, ",");
     // 无歧义欧式小数逗号（如 19,99 或 1234,50）转小数点，其余逗号视为千分位移除
@@ -1182,7 +1183,7 @@
 
   function coinSymbol(cur) {
     const s = String(CURRENCY_SYMBOLS[cur] || "¥").trim();
-    const m = s.match(/[¥$€£₩]/);
+    const m = s.match(/[¥$€£₩₺]/);
     return m ? m[0] : s.slice(0, 1);
   }
 

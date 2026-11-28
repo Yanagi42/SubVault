@@ -1244,6 +1244,7 @@ fn looks_like_has_amount_cue(s: &str) -> bool {
         || s.contains('€')
         || s.contains('£')
         || s.contains('₩')
+        || s.contains('₺')
 }
 
 fn walk_nodes(

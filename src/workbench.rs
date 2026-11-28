@@ -6514,8 +6514,8 @@ fn normalize_user_amount(raw: &str) -> Option<String> {
     // Strip common pasted currency prefixes (e.g. "US$ 20.00", "¥68.00", "RMB 199", "€15.00")
     for prefix in [
         "US$", "HK$", "CA$", "AU$", "NT$", "JP¥", "JP￥", "CN¥", "CN￥", "RMB", "CNY", "USD",
-        "EUR", "GBP", "JPY", "HKD", "CAD", "AUD", "SGD", "TWD", "KRW", "CHF", "S$", "A$", "C$",
-        "¥", "￥", "$", "€", "£", "₩",
+        "EUR", "GBP", "JPY", "HKD", "CAD", "AUD", "SGD", "TWD", "KRW", "CHF", "TRY", "TL", "S$",
+        "A$", "C$", "¥", "￥", "$", "€", "£", "₩", "₺",
     ] {
         let up = s.to_ascii_uppercase();
         if up.starts_with(&prefix.to_ascii_uppercase()) {
@@ -6527,7 +6527,28 @@ fn normalize_user_amount(raw: &str) -> Option<String> {
         }
     }
     for suffix in [
-        "元", "円", "圆", "块", "RMB", "CNY", "USD", "EUR", "GBP", "JPY",
+        "土耳其里拉",
+        "里拉",
+        "元",
+        "円",
+        "圆",
+        "块",
+        "RMB",
+        "CNY",
+        "USD",
+        "EUR",
+        "GBP",
+        "JPY",
+        "HKD",
+        "CAD",
+        "AUD",
+        "SGD",
+        "TWD",
+        "KRW",
+        "CHF",
+        "TRY",
+        "TL",
+        "₺",
     ] {
         if let Some(rest) = s.strip_suffix(suffix) {
             s = rest.trim().to_string();
@@ -6911,6 +6932,16 @@ mod wave2b_workbench_tests {
         );
         assert_eq!(normalize_user_amount("€15,99").as_deref(), Some("15.99"));
         assert_eq!(normalize_user_amount("98元").as_deref(), Some("98.00"));
+        assert_eq!(normalize_user_amount("₺199,99").as_deref(), Some("199.99"));
+        assert_eq!(
+            normalize_user_amount("TRY 249.00").as_deref(),
+            Some("249.00")
+        );
+        assert_eq!(
+            normalize_user_amount("149,99 TL").as_deref(),
+            Some("149.99")
+        );
+        assert_eq!(normalize_user_amount("299里拉").as_deref(), Some("299.00"));
         assert_eq!(normalize_user_amount("not-a-number"), None);
 
         assert_eq!(
@@ -6941,11 +6972,13 @@ mod wave2b_workbench_tests {
         let addr = server.addr();
         let tok = server.token().to_string();
 
-        // 1. Bootstrap reports features.reextract = true and 12 currencies
+        // 1. Bootstrap reports features.reextract = true and 13 currencies (including TRY)
         let (st, boot) = get_json(addr, "/api/bootstrap", &tok);
         assert_eq!(st, 200);
         assert_eq!(boot["features"]["reextract"], true);
-        assert_eq!(boot["currencies"].as_array().unwrap().len(), 12);
+        let curs = boot["currencies"].as_array().unwrap();
+        assert_eq!(curs.len(), 13);
+        assert!(curs.iter().any(|c| c == "TRY"), "TRY missing: {boot}");
 
         // Init vault
         let (st, init_res) = post_json(

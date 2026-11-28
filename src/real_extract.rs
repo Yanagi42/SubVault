@@ -7,7 +7,7 @@
 //! - Multiple distinct paid amounts on the same document produce `status = "conflict"` rather
 //!   than guessing.
 //! - Supports major currencies (`USD`, `CNY`, `EUR`, `GBP`, `JPY`, `HKD`, `CAD`, `AUD`, `SGD`,
-//!   `TWD`, `KRW`, `CHF`).
+//!   `TWD`, `KRW`, `CHF`, `TRY`).
 //! - Supports UTF-8 (with/without BOM), UTF-16LE/BE BOM, and GB18030/GBK CSVs (Alipay / WeChat / Bank / Store).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,13 +25,14 @@ pub const MAX_CSV_CANDIDATES: usize = 500;
 const MAX_REAL_CANDIDATES: usize = 64;
 
 pub const SUPPORTED_CURRENCIES: &[&str] = &[
-    "USD", "CNY", "EUR", "GBP", "JPY", "HKD", "CAD", "AUD", "SGD", "TWD", "KRW", "CHF",
+    "USD", "CNY", "EUR", "GBP", "JPY", "HKD", "CAD", "AUD", "SGD", "TWD", "KRW", "CHF", "TRY",
 ];
 
 pub fn normalize_currency(raw: &str) -> Option<&'static str> {
     let up = raw.trim().to_ascii_uppercase();
     match up.as_str() {
         "RMB" => Some("CNY"),
+        "TL" => Some("TRY"),
         other => SUPPORTED_CURRENCIES
             .iter()
             .copied()
@@ -1591,6 +1592,7 @@ const CURRENCY_SYMBOLS: &[(&str, &str)] = &[
     ("¥", "CNY"),
     ("￥", "CNY"),
     ("₩", "KRW"),
+    ("₺", "TRY"),
 ];
 
 fn try_parse_money_at(
@@ -1628,14 +1630,22 @@ fn try_parse_money_at(
         }
     }
 
-    // 2. Prefix ISO currency code (`USD 19.99`, `CNY 98.00`, `RMB 98.00`)
+    // 2. Prefix ISO currency code (`USD 19.99`, `CNY 98.00`, `RMB 98.00`, `TRY 199.99`)
     if prev_ok && !prev_is_minus {
         if let Some((code, after_code)) = strip_leading_iso_currency(tail) {
             let after_ws =
-                after_code.trim_start_matches([' ', ':', '：', '$', '¥', '￥', '€', '£']);
-            if let Some((num_raw, _)) = take_number_prefix(after_ws) {
-                if let Some(amt) = normalize_amount_text(num_raw) {
-                    return Some((code, amt));
+                after_code.trim_start_matches([' ', ':', '：', '$', '¥', '￥', '€', '£', '₺']);
+            if let Some((num_raw, after_num)) = take_number_prefix(after_ws) {
+                let is_try_banner = code == "TRY"
+                    && tail.starts_with("TRY")
+                    && !after_code.trim_start().starts_with('₺')
+                    && !num_raw.contains('.')
+                    && !num_raw.contains(',')
+                    && starts_with_english_try_non_money_unit(after_num);
+                if !is_try_banner {
+                    if let Some(amt) = normalize_amount_text(num_raw) {
+                        return Some((code, amt));
+                    }
                 }
             }
         }
@@ -1655,6 +1665,7 @@ fn try_parse_money_at(
                 }
             }
             const CJK_SUFFIX_CURRENCIES: &[(&str, &str)] = &[
+                ("土耳其里拉", "TRY"),
                 ("新加坡元", "SGD"),
                 ("新台币", "TWD"),
                 ("人民币", "CNY"),
@@ -1672,6 +1683,7 @@ fn try_parse_money_at(
                 ("加元", "CAD"),
                 ("澳元", "AUD"),
                 ("新元", "SGD"),
+                ("里拉", "TRY"),
                 ("元", "CNY"),
                 ("圆", "CNY"),
                 ("円", "JPY"),
@@ -1720,27 +1732,68 @@ fn leading_iso_currency(s: &str) -> Option<&'static str> {
     strip_leading_iso_currency(s).map(|(c, _)| c)
 }
 
+fn starts_with_english_try_non_money_unit(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    if trimmed.starts_with('%') {
+        return true;
+    }
+    let word_len = trimmed
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    if word_len == 0 {
+        return false;
+    }
+    let word = &trimmed[..word_len];
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "day"
+            | "days"
+            | "week"
+            | "weeks"
+            | "month"
+            | "months"
+            | "year"
+            | "years"
+            | "hour"
+            | "hours"
+            | "minute"
+            | "minutes"
+            | "time"
+            | "times"
+            | "free"
+            | "for"
+    )
+}
+
 fn strip_leading_iso_currency(s: &str) -> Option<(&'static str, &str)> {
-    const CODES: &[(&str, &str)] = &[
-        ("USD", "USD"),
-        ("CNY", "CNY"),
-        ("RMB", "CNY"),
-        ("EUR", "EUR"),
-        ("GBP", "GBP"),
-        ("JPY", "JPY"),
-        ("HKD", "HKD"),
-        ("CAD", "CAD"),
-        ("AUD", "AUD"),
-        ("SGD", "SGD"),
-        ("TWD", "TWD"),
-        ("KRW", "KRW"),
-        ("CHF", "CHF"),
+    const CODES: &[(&str, &str, bool)] = &[
+        ("USD", "USD", false),
+        ("CNY", "CNY", false),
+        ("RMB", "CNY", false),
+        ("EUR", "EUR", false),
+        ("GBP", "GBP", false),
+        ("JPY", "JPY", false),
+        ("HKD", "HKD", false),
+        ("CAD", "CAD", false),
+        ("AUD", "AUD", false),
+        ("SGD", "SGD", false),
+        ("TWD", "TWD", false),
+        ("KRW", "KRW", false),
+        ("CHF", "CHF", false),
+        // Case-sensitive to avoid colliding with the English verb "Try"/"try" or lowercase "tl"
+        ("TRY", "TRY", true),
+        ("TL", "TRY", true),
     ];
-    for &(token, code) in CODES {
-        if s.len() >= token.len()
+    for &(token, code, exact_case) in CODES {
+        let matched = s.len() >= token.len()
             && s.is_char_boundary(token.len())
-            && s[..token.len()].eq_ignore_ascii_case(token)
-        {
+            && if exact_case {
+                &s[..token.len()] == token
+            } else {
+                s[..token.len()].eq_ignore_ascii_case(token)
+            };
+        if matched {
             let rest = &s[token.len()..];
             let boundary = rest
                 .chars()
@@ -5472,7 +5525,8 @@ fn parse_csv_amount(
 
     // Sign AFTER prefix ISO code: `USD -20.00`, `CNY -15.00`
     if let Some((code, after_code)) = strip_leading_iso_currency(s) {
-        let after_ws = after_code.trim_start_matches([' ', ':', '：', '$', '¥', '￥', '€', '£']);
+        let after_ws =
+            after_code.trim_start_matches([' ', ':', '：', '$', '¥', '￥', '€', '£', '₺']);
         if let Some(rest) = after_ws
             .strip_prefix('-')
             .or_else(|| after_ws.strip_prefix('\u{2212}'))
@@ -5562,6 +5616,7 @@ fn extract_header_currency(raw: &str) -> Option<&'static str> {
                     "€" => return Some("EUR"),
                     "£" => return Some("GBP"),
                     "円" => return Some("JPY"),
+                    "₺" | "里拉" | "土耳其里拉" => return Some("TRY"),
                     _ => {}
                 }
             }
@@ -5878,6 +5933,50 @@ mod tests {
             find_money_in_str("$25.00 CAD"),
             Some(("CAD", "25.00".into()))
         );
+        // Turkish Lira (`TRY` / `₺` / `TL` / `里拉`) without colliding with English "Try ..."
+        assert_eq!(normalize_currency("try"), Some("TRY"));
+        assert_eq!(normalize_currency("TL"), Some("TRY"));
+        assert_eq!(find_money_in_str("₺199.99"), Some(("TRY", "199.99".into())));
+        assert_eq!(
+            find_money_in_str("₺ 1.299,50"),
+            Some(("TRY", "1299.50".into()))
+        );
+        assert_eq!(
+            find_money_in_str("199,99 ₺"),
+            Some(("TRY", "199.99".into()))
+        );
+        assert_eq!(
+            find_money_in_str("TRY 249.99"),
+            Some(("TRY", "249.99".into()))
+        );
+        assert_eq!(
+            find_money_in_str("TRY ₺149,99"),
+            Some(("TRY", "149.99".into()))
+        );
+        assert_eq!(
+            find_money_in_str("249.99 TRY"),
+            Some(("TRY", "249.99".into()))
+        );
+        assert_eq!(
+            find_money_in_str("149,99 TL"),
+            Some(("TRY", "149.99".into()))
+        );
+        assert_eq!(
+            find_money_in_str("TL 149,99"),
+            Some(("TRY", "149.99".into()))
+        );
+        assert_eq!(
+            find_money_in_str("299.00里拉"),
+            Some(("TRY", "299.00".into()))
+        );
+        assert_eq!(
+            find_money_in_str("299.00 土耳其里拉"),
+            Some(("TRY", "299.00".into()))
+        );
+        assert_eq!(find_money_in_str("Try 7 days free"), None);
+        assert_eq!(find_money_in_str("try 30 days for free"), None);
+        assert_eq!(find_money_in_str("TRY 7 DAYS FREE"), None);
+        assert_eq!(find_money_in_str("1 try remaining"), None);
         // Reject malformed European grouping and date-like commas
         assert_eq!(normalize_amount_text("1.299,50"), Some("1299.50".into()));
         assert_eq!(normalize_amount_text("1.2.3,45"), None);
