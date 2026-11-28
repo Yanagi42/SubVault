@@ -297,16 +297,22 @@ fn main() {
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    // Watch for in-page "退出 SubVault" (/api/shutdown) so the native window closes cleanly.
-    let watcher_server = Arc::clone(&server);
+    // Watch for in-page "退出 SubVault" (/api/shutdown) using a Weak ref so it never delays drop.
+    let watcher_server = Arc::downgrade(&server);
     let watcher_proxy = proxy.clone();
-    thread::spawn(move || {
-        while !watcher_server.is_shutdown() {
-            thread::sleep(Duration::from_millis(120));
+    thread::spawn(move || loop {
+        let Some(srv) = watcher_server.upgrade() else {
+            break;
+        };
+        if srv.is_shutdown() {
+            drop(srv);
+            // Brief flush window for the /api/shutdown HTTP response before closing the window.
+            thread::sleep(Duration::from_millis(50));
+            let _ = watcher_proxy.send_event(AppEvent::ServerShutdown);
+            break;
         }
-        // Give the HTTP shutdown response a brief moment to flush before closing the window.
-        thread::sleep(Duration::from_millis(220));
-        let _ = watcher_proxy.send_event(AppEvent::ServerShutdown);
+        drop(srv);
+        thread::sleep(Duration::from_millis(40));
     });
 
     let icon = load_app_icon();
@@ -404,6 +410,8 @@ fn main() {
     let last_download: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
     let server_slot = RefCell::new(Some(server));
     let webview_slot = RefCell::new(Some(webview));
+    #[cfg(windows)]
+    let single_instance_slot = RefCell::new(Some(_single_instance));
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -413,6 +421,8 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // Hide window immediately (<1ms) so closing feels instant while WebView2 & server tear down.
+                window.set_visible(false);
                 if let Some(srv) = server_slot.borrow().as_ref() {
                     srv.request_shutdown();
                 }
@@ -420,6 +430,10 @@ fn main() {
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(AppEvent::ServerShutdown) => {
+                window.set_visible(false);
+                if let Some(srv) = server_slot.borrow().as_ref() {
+                    srv.request_shutdown();
+                }
                 *webview_slot.borrow_mut() = None;
                 *control_flow = ControlFlow::Exit;
             }
@@ -471,10 +485,14 @@ fn main() {
                 }
             }
             Event::LoopDestroyed => {
+                *webview_slot.borrow_mut() = None;
                 if let Some(srv) = server_slot.borrow_mut().take() {
                     srv.request_shutdown();
                 }
-                *webview_slot.borrow_mut() = None;
+                #[cfg(windows)]
+                {
+                    *single_instance_slot.borrow_mut() = None;
+                }
             }
             _ => {}
         }

@@ -235,9 +235,9 @@ impl WorkbenchServer {
     }
 
     pub fn request_shutdown(&self) {
-        self.state.shutdown.store(true, Ordering::SeqCst);
-        clear_active_vault(&self.state);
-        let _ = TcpStream::connect(self.addr);
+        if !self.state.shutdown.swap(true, Ordering::SeqCst) {
+            clear_active_vault(&self.state);
+        }
     }
 
     pub fn stop(mut self) {
@@ -250,9 +250,7 @@ impl WorkbenchServer {
 
 impl Drop for WorkbenchServer {
     fn drop(&mut self) {
-        self.state.shutdown.store(true, Ordering::SeqCst);
-        clear_active_vault(&self.state);
-        let _ = TcpStream::connect(self.addr);
+        self.request_shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -351,10 +349,10 @@ fn serve_loop(listener: TcpListener, state: Arc<ServerState>) {
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(35));
+                thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(25));
             }
         }
     }
@@ -7958,5 +7956,26 @@ mod wave2b_workbench_tests {
         assert_eq!(cli_rep.body["reason"], "mail_secret_cli_arg_forbidden");
 
         server.stop();
+    }
+
+    #[test]
+    fn shutdown_is_idempotent_and_fast_without_closed_port_stall() {
+        let server = WorkbenchServer::start(WorkbenchOptions {
+            port: 0,
+            open_browser: false,
+            initial_vault: None,
+        })
+        .expect("start workbench");
+        let t0 = Instant::now();
+        // Simulate CloseRequested -> listener closes -> LoopDestroyed second shutdown -> Drop/stop
+        server.request_shutdown();
+        thread::sleep(Duration::from_millis(60));
+        server.request_shutdown();
+        server.stop();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown stalled for {elapsed:?} (expected <500ms)"
+        );
     }
 }
