@@ -2574,6 +2574,7 @@ dependencies = [
  "sha2",
  "tl",
  "webpki-roots",
+ "windows",
  "zeroize",
 ]
 
