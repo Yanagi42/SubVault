@@ -562,8 +562,20 @@ fn extract_from_lines_with_ctx(
         || joined_cjk_norm.contains("即将扣款")
         || title_subject_raw.contains("续费提醒");
 
+    let is_free_trial_deferral = joined_lower.contains("free trial")
+        || joined_lower.contains("no charge today")
+        || joined_lower.contains("won't be charged until")
+        || joined_lower.contains("will not be charged until");
+    let is_subscription_confirmed_doc = !is_free_trial_deferral
+        && (paid_probe_lower.contains("subscription confirmed")
+            || paid_probe_lower.contains("your subscription is confirmed")
+            || paid_probe_lower.contains("confirms your subscription purchase")
+            || title_subject_lower.contains("subscription is confirmed")
+            || title_subject_lower.contains("subscription confirmed"));
+
     let title_subject_cjk = collapse_cjk_spaces(&title_subject_raw);
-    let has_past_tense_paid_signal = paid_probe_lower.contains("receipt")
+    let has_past_tense_paid_signal = is_subscription_confirmed_doc
+        || paid_probe_lower.contains("receipt")
         || paid_probe_lower.contains("order receipt")
         || paid_probe_lower.contains("payment confirmation")
         || paid_probe_lower.contains("invoice paid")
@@ -646,7 +658,8 @@ fn extract_from_lines_with_ctx(
 
         // 1. Explicit paid amount (same line, inline `$20.00 paid on <date>`, or label on line i + money on line i+1)
         if !is_footer {
-            if let Some((cur, amt, used_next)) = match_explicit_paid_amount(lines, i, yen_currency)
+            if let Some((cur, amt, used_next)) =
+                match_explicit_paid_amount(lines, i, yen_currency, is_subscription_confirmed_doc)
             {
                 let excerpt = if used_next {
                     format!("{} {}", text, lines[i + 1].text.trim())
@@ -731,7 +744,9 @@ fn extract_from_lines_with_ctx(
 
         // 3. Generic Total line (honestly classified!)
         if !is_footer {
-            if let Some((cur, amt, used_next)) = match_total_amount(lines, i, yen_currency) {
+            if let Some((cur, amt, used_next)) =
+                match_total_amount(lines, i, yen_currency, is_subscription_confirmed_doc)
+            {
                 let excerpt = if used_next {
                     format!("{} {}", text, lines[i + 1].text.trim())
                 } else {
@@ -1003,6 +1018,11 @@ fn infer_yen_currency(joined_lower: &str, joined_raw: &str) -> &'static str {
         || joined_raw.contains('円')
         || joined_raw.contains("消費税")
         || joined_raw.contains("税込")
+        || joined_lower.contains("gmt+9")
+        || joined_lower.contains("utc+9")
+        || joined_lower.contains("+0900")
+        || joined_lower.contains("+09:00")
+        || contains_ascii_word(joined_lower, "jst")
         || has_kana;
     if has_strong_jpy {
         return "JPY";
@@ -1086,6 +1106,7 @@ fn match_explicit_paid_amount(
     lines: &[RealLine],
     idx: usize,
     yen_currency: &'static str,
+    is_subscription_confirmed_doc: bool,
 ) -> Option<(&'static str, String, bool)> {
     const EN_LABELS: &[&str] = &[
         "amount paid",
@@ -1145,6 +1166,15 @@ fn match_explicit_paid_amount(
             &line["you paid ".len()..]
         };
         if let Some((cur, amt)) = try_parse_money_at(tail.trim_start(), 0, yen_currency) {
+            return Some((cur, amt, false));
+        }
+    }
+
+    // Confirmed subscription intro/promo charge sentence (e.g. Apple Subscription Confirmed):
+    // `You will be charged ₺699.99/month for 3 months, then ₺2,049.99/month.`
+    if is_subscription_confirmed_doc && lower.starts_with("you will be charged ") {
+        let tail = line["you will be charged ".len()..].trim_start();
+        if let Some((cur, amt)) = try_parse_money_at(tail, 0, yen_currency) {
             return Some((cur, amt, false));
         }
     }
@@ -1246,6 +1276,7 @@ fn match_total_amount(
     lines: &[RealLine],
     idx: usize,
     yen_currency: &'static str,
+    is_subscription_confirmed_doc: bool,
 ) -> Option<(&'static str, String, bool)> {
     const EN_TOTALS: &[&str] = &[
         "grand total",
@@ -1254,6 +1285,7 @@ fn match_total_amount(
         "total amount",
         "total",
     ];
+    const EN_SUB_CONFIRMED_TOTALS: &[&str] = &["renewal price", "subscription price"];
     const ZH_TOTALS: &[&str] = &["合计金额", "总计金额", "总计", "合计", "总额"];
     const EXCLUDE_LOWER: &[&str] = &[
         "subtotal",
@@ -1322,6 +1354,25 @@ fn match_total_amount(
                     parse_cross_line_amount_value(lines[idx + 1].text.trim(), None, yen_currency)
                 {
                     return Some((cur, amt, true));
+                }
+            }
+        }
+    }
+
+    if is_subscription_confirmed_doc {
+        for &label in EN_SUB_CONFIRMED_TOTALS {
+            if let Some(rest) = strip_label_ascii(line, label) {
+                if let Some((cur, amt)) = find_money_in_str_with_options(rest, None, yen_currency) {
+                    return Some((cur, amt, false));
+                }
+                if is_empty_or_tax_note(rest) && idx + 1 < lines.len() {
+                    if let Some((cur, amt)) = parse_cross_line_amount_value(
+                        lines[idx + 1].text.trim(),
+                        None,
+                        yen_currency,
+                    ) {
+                        return Some((cur, amt, true));
+                    }
                 }
             }
         }
@@ -2621,7 +2672,16 @@ fn brand_from_sender_domain(email: &str) -> Option<String> {
 
 fn extract_vendor_from_title_or_heading(raw: &str) -> Option<String> {
     let cleaned_title = crate::html_dom::strip_webmail_title_suffix(raw);
-    let s = cleaned_title.trim();
+    let mut s = cleaned_title.trim();
+    for hdr in ["subject:", "subject：", "主题:", "主题："] {
+        if s.len() >= hdr.len()
+            && s.is_char_boundary(hdr.len())
+            && s[..hdr.len()].eq_ignore_ascii_case(hdr)
+        {
+            s = s[hdr.len()..].trim();
+            break;
+        }
+    }
     if s.is_empty() || s.chars().count() > 140 {
         return None;
     }
@@ -2839,8 +2899,10 @@ fn extract_hints_with_ctx(
 ) -> ExtractedHints {
     let mut hints = ExtractedHints::default();
     let mut processor_vendor_fallback: Option<String> = None;
+    let mut app_vendor: Option<String> = None;
     let mut email_account: Option<String> = None;
     let mut fallback_account: Option<String> = None;
+    let mut header_to_email: Option<String> = None;
     let mut sentence_recipient_email: Option<String> = None;
     let mut tier1_date: Option<String> = None;
     let mut tier2_date: Option<String> = None;
@@ -2923,7 +2985,9 @@ fn extract_hints_with_ctx(
     const DATE_LABELS_EN_T2: &[&str] = &["date", "issued", "created", "sent on", "sent"];
     const DATE_LABELS_ZH_T1: &[&str] = &[
         "开票日期",
+        "订购时间",
         "订购日期",
+        "订单时间",
         "订单日期",
         "购买日期",
         "购买时间",
@@ -3042,6 +3106,43 @@ fn extract_hints_with_ctx(
                 let v = clean_hint_value(candidate);
                 if is_plausible_vendor(&v) {
                     hints.vendor = Some(v);
+                }
+            }
+        }
+
+        // Capture explicit App / Application KV row (e.g. Apple App Store `App | Google One`)
+        if app_vendor.is_none() {
+            for &lbl in ["app", "application"].iter() {
+                if let Some(rest) = strip_label_ascii_kv(t, lbl) {
+                    let candidate = if rest.is_empty() {
+                        next_line.unwrap_or("")
+                    } else {
+                        rest
+                    };
+                    let v = clean_hint_value(candidate);
+                    if is_plausible_vendor(&v) && !is_payment_processor_name(&v) {
+                        app_vendor = Some(v);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Capture Thunderbird / exported-HTML `To: <email>` header recipient fallback (top 15 lines only)
+        if header_to_email.is_none() && idx < 15 {
+            let rest_opt = strip_label_ascii_kv(t, "to")
+                .or_else(|| strip_label_zh_strict_colon(&cjk_t, "收件人"));
+            if let Some(rest) = rest_opt {
+                let candidate = if rest.is_empty() {
+                    next_line.unwrap_or("")
+                } else {
+                    rest
+                };
+                if let Some(email) = first_email_token(candidate) {
+                    if !email.contains('*') && !is_non_customer_email(&email, sender_domain.as_deref())
+                    {
+                        header_to_email = Some(email);
+                    }
                 }
             }
         }
@@ -3190,6 +3291,7 @@ fn extract_hints_with_ctx(
     hints.account_label = email_account
         .or(fallback_account)
         .or(mime_recipient_email)
+        .or(header_to_email)
         .or(sentence_recipient_email);
 
     // Structured 2D HTML table -> flat table -> Chinese `*类别*商品` -> amount-row plan extraction
@@ -3222,6 +3324,17 @@ fn extract_hints_with_ctx(
             if item_price_line.is_none() {
                 item_price_line = price_ctx;
             }
+        }
+    }
+
+    // Prefer explicit third-party `App` row (e.g. `App: Google One`) over storefront `From: Apple`
+    if let Some(app) = app_vendor {
+        let current_is_storefront = hints
+            .vendor
+            .as_deref()
+            .is_none_or(|v| v.eq_ignore_ascii_case("apple") || is_payment_processor_name(v));
+        if current_is_storefront && !app.eq_ignore_ascii_case("apple") {
+            hints.vendor = Some(app);
         }
     }
 
@@ -3839,7 +3952,11 @@ fn looks_like_order_id(v: &str) -> bool {
         return false;
     }
     let up = trimmed.to_ascii_uppercase();
-    if up.starts_with("GPA.") || up.starts_with("INV-") || up.starts_with("ORD-") {
+    if up.starts_with("GPA.")
+        || up.starts_with("SOP.")
+        || up.starts_with("INV-")
+        || up.starts_with("ORD-")
+    {
         return true;
     }
     let digit_count = trimmed.bytes().filter(u8::is_ascii_digit).count();
@@ -4699,49 +4816,57 @@ fn detect_cycles_in_text(lower: &str, raw: &str) -> Vec<&'static str> {
         found.push("yearly");
     }
 
-    let is_quarterly = contains_slash_cycle_token(lower, "/quarter")
-        || contains_slash_cycle_token(lower, "/qtr")
-        || lower.contains("per quarter")
-        || lower.contains("3 months")
-        || contains_ascii_word(lower, "quarterly")
-        || raw.contains("/季")
-        || raw.contains("/每季")
-        || raw.contains("每季")
-        || raw.contains("按季")
-        || raw.contains("季付")
-        || raw.contains("连续包季")
-        || raw.contains("季卡")
-        || raw.contains("一季度")
-        || raw.contains("季度")
-        || raw.contains("3个月");
+    let norm_lower = lower.replace('\u{00a0}', " ");
+    let norm_raw = raw.replace('\u{00a0}', " ");
+    let is_monthly = contains_slash_cycle_token(&norm_lower, "/month")
+        || contains_slash_cycle_token(&norm_lower, "/mth")
+        || contains_slash_cycle_token(&norm_lower, "/mo")
+        || norm_lower.contains("/seat/month")
+        || norm_lower.contains("/user/month")
+        || norm_lower.contains("/seat/mo")
+        || norm_lower.contains("/user/mo")
+        || norm_lower.contains("per month")
+        || norm_lower.contains("every month")
+        || norm_lower.contains("each month")
+        || norm_lower.contains("1 month")
+        || contains_ascii_word(&norm_lower, "monthly")
+        || norm_raw.contains("/月")
+        || norm_raw.contains("/每月")
+        || norm_raw.contains("每月")
+        || norm_raw.contains("每个月")
+        || norm_raw.contains("按月")
+        || norm_raw.contains("月付")
+        || norm_raw.contains("包月")
+        || norm_raw.contains("连续包月")
+        || norm_raw.contains("月卡")
+        || norm_raw.contains("月度会员")
+        || norm_raw.contains("1个月")
+        || norm_raw.contains("一个月");
+
+    let is_promo_3m_duration = is_monthly
+        || norm_lower.contains("for 3 months")
+        || norm_raw.contains("收取 3 个月")
+        || norm_raw.contains("收取3个月");
+    let is_quarterly = contains_slash_cycle_token(&norm_lower, "/quarter")
+        || contains_slash_cycle_token(&norm_lower, "/qtr")
+        || norm_lower.contains("per quarter")
+        || (!is_promo_3m_duration && norm_lower.contains("3 months"))
+        || contains_ascii_word(&norm_lower, "quarterly")
+        || norm_raw.contains("/季")
+        || norm_raw.contains("/每季")
+        || norm_raw.contains("每季")
+        || norm_raw.contains("按季")
+        || norm_raw.contains("季付")
+        || norm_raw.contains("连续包季")
+        || norm_raw.contains("季卡")
+        || norm_raw.contains("一季度")
+        || norm_raw.contains("季度")
+        || (!is_promo_3m_duration
+            && (norm_raw.contains("3个月") || norm_raw.contains("3 个月")));
     if is_quarterly {
         found.push("quarterly");
     }
 
-    let is_monthly = contains_slash_cycle_token(lower, "/month")
-        || contains_slash_cycle_token(lower, "/mth")
-        || contains_slash_cycle_token(lower, "/mo")
-        || lower.contains("/seat/month")
-        || lower.contains("/user/month")
-        || lower.contains("/seat/mo")
-        || lower.contains("/user/mo")
-        || lower.contains("per month")
-        || lower.contains("every month")
-        || lower.contains("each month")
-        || lower.contains("1 month")
-        || contains_ascii_word(lower, "monthly")
-        || raw.contains("/月")
-        || raw.contains("/每月")
-        || raw.contains("每月")
-        || raw.contains("每个月")
-        || raw.contains("按月")
-        || raw.contains("月付")
-        || raw.contains("包月")
-        || raw.contains("连续包月")
-        || raw.contains("月卡")
-        || raw.contains("月度会员")
-        || raw.contains("1个月")
-        || raw.contains("一个月");
     if is_monthly {
         found.push("monthly");
     }
@@ -6998,6 +7123,177 @@ mod tests {
         assert_eq!(
             parse_date_token("Thu, 15 Oct 2026 10:23:14 GMT"),
             Some("2026-10-15".into())
+        );
+    }
+
+    #[test]
+    fn extracts_apple_subscription_confirmed_try_promo_and_google_play_zh_jpy_promo() {
+        // 1. Apple "Your Subscription is Confirmed" (Thunderbird HTML export, Turkish Lira, 3-month promo)
+        let apple_confirmed_html = r#"<!DOCTYPE html>
+<html>
+<head><title>Your Subscription is Confirmed</title></head>
+<body>
+<table class="moz-header-part1 moz-main-header"><tr><td><b>Subject: </b>Your Subscription is Confirmed</td></tr><tr><td><b>From: </b>Apple &lt;no_reply@email.apple.com&gt;</td></tr><tr><td><b>Date: </b>11/25/2026, 2:38 PM</td></tr></table>
+<table class="moz-header-part2 moz-main-header"><tr><td><b>To: </b>user@example.com</td></tr></table><br>
+<div class="aapl-desktop-div">
+<table class="aapl-desktop-tbl">
+  <tr>
+    <td><img alt="Apple" src="cid:logo"></td>
+    <td>Subscription Confirmed</td>
+  </tr>
+  <tr>
+    <td colspan="2">
+      <table id="content-tbl">
+        <tr><td>
+          <table class="content-lockup"><tr>
+            <td><img alt="Google AI Pro (5 TB)" src="cid:art"></td>
+            <td><table>
+              <tr><td><span>Google One</span></td></tr>
+              <tr><td><span>Google AI Pro (5 TB) (1&nbsp;month)</span></td></tr>
+              <tr><td><span>₺2,049.99/month</span></td></tr>
+            </table></td>
+          </tr></table>
+        </td></tr>
+        <tr><td>Dear Alex,</td></tr>
+        <tr><td>This email confirms your subscription purchase:</td></tr>
+        <tr><td>
+          <table>
+            <tr><td><b>App</b></td><td width="10"></td><td>Google One</td></tr>
+            <tr><td><b>Subscription</b></td><td width="10"></td><td>Google AI Pro (5 TB)</td></tr>
+            <tr><td><b>Content Provider</b></td><td width="10"></td><td>Google LLC</td></tr>
+            <tr><td><b>Date of Purchase
+</b></td><td width="10"></td><td>25 November 2026</td></tr>
+            <tr><td><b>Renewal Price</b></td><td width="10"></td><td>₺2,049.99/month</td></tr>
+            <tr><td><b>Details</b></td><td width="10"></td><td>
+              <table>
+                <tr><td>Google AI Pro (5 TB)</td></tr>
+                <tr><td>₺2,049.99/month</td></tr>
+                <tr><td>You will be charged ₺699.99/month for 3&nbsp;months, then ₺2,049.99/month.</td></tr>
+              </table>
+            </td></tr>
+          </table>
+        </td></tr>
+        <tr><td>Your subscription continues for ₺2,049.99/month starting 25 February 2027 until cancelled. You can cancel at any time.</td></tr>
+        <tr><td>Sincerely,<br>Apple</td></tr>
+      </table>
+    </td>
+  </tr>
+  <tr><td colspan="2">Copyright © 2026 Apple Distribution International Ltd.</td></tr>
+</table>
+</div>
+</body></html>"#;
+        let res_apple = extract_real_html(apple_confirmed_html);
+
+        // 2. Chinese Google Play order receipt billed in JPY (`￥` + `GMT+9` + 3-month promo)
+        let gplay_zh_jpy_html = r#"<!DOCTYPE html>
+<html>
+<head><title>您的Google Play订单收据(2026年10月1日)</title></head>
+<body>
+<table class="moz-header-part1 moz-main-header"><tr><td><b>Subject: </b>您的Google Play订单收据(2026年10月1日)</td></tr><tr><td><b>From: </b>Google Play &lt;googleplay-noreply@google.com&gt;</td></tr><tr><td><b>Date: </b>10/1/2026, 5:26 PM</td></tr></table>
+<table class="moz-header-part2 moz-main-header"><tr><td><b>To: </b>buyer@example.com</td></tr></table><br>
+<div style="color: #333333;">
+<div>非常感谢！</div>
+<div>
+您在 Google Play 上向Google Digital Inc.购买了订阅。如果您未取消订阅，我们会<b>自动向您收取 3 个月的费用，价格为 ￥18,200/月，之后自 2027年1月1日起，价格为 ￥36,400/月</b>。您可以随时取消订阅。
+</div>
+<div>
+<b>
+订单号： </b> SOP.3312-4456-7789-12345<br>
+<b>
+订购时间： </b> 2026年10月1日 GMT+9 18:26:30
+<br><b>
+您的账号：</b> buyer@example.com
+</div>
+<table role="presentation"><tbody><tr><td>商品 </td><td>价格 </td></tr></tbody></table>
+<table role="presentation">
+<tr>
+<tr>
+<td><span><span dir="ltr">Google AI Ultra (30 TB) (Google One)</span>（开发者：Google LLC）</span></td>
+<td><span itemprop="price"><span>￥18,200/月</span></span></td>
+</tr>
+<tr><td>自动续订的订阅 </td><td></td></tr>
+</tr>
+</table>
+<table role="presentation">
+<tr><td colspan="2"><span dir="left">总计</span>: <span>
+￥18,200/月 </span></td></tr>
+<tr><td colspan="2">（内含 ￥1,655 的增值税）</td></tr>
+</table>
+<table role="presentation">
+<tr><td>付款方式： </td><td><table role="presentation"><tbody><tr><td>Mastercard-4321</td></tr></tbody></table></td></tr>
+</table>
+<div>© 2026 Google | 保留所有权利。</div>
+</div>
+</body></html>"#;
+        let res_gplay = extract_real_html(gplay_zh_jpy_html);
+
+        assert_eq!(res_apple.status, "matched", "apple failed: {res_apple:?}");
+        let a_amt = &res_apple.candidates[res_apple.adopt_amount_idx.unwrap()];
+        assert_eq!(a_amt.value["currency"], "TRY");
+        assert_eq!(a_amt.value["amount_text"], "699.99");
+        assert_eq!(res_apple.hints.vendor.as_deref(), Some("Google One"));
+        assert_eq!(
+            res_apple.hints.plan_name.as_deref(),
+            Some("Google AI Pro (5 TB)")
+        );
+        assert_eq!(res_apple.hints.bill_date.as_deref(), Some("2026-11-25"));
+        assert_eq!(res_apple.hints.billing_cycle.as_deref(), Some("monthly"));
+        assert_eq!(
+            res_apple.hints.account_label.as_deref(),
+            Some("user@example.com")
+        );
+
+        assert_eq!(res_gplay.status, "matched", "gplay failed: {res_gplay:?}");
+        let g_amt = &res_gplay.candidates[res_gplay.adopt_amount_idx.unwrap()];
+        assert_eq!(g_amt.value["currency"], "JPY");
+        assert_eq!(g_amt.value["amount_text"], "18200.00");
+        assert_eq!(res_gplay.hints.bill_date.as_deref(), Some("2026-10-01"));
+        assert_eq!(res_gplay.hints.billing_cycle.as_deref(), Some("monthly"));
+        assert_eq!(
+            res_gplay.hints.account_label.as_deref(),
+            Some("buyer@example.com")
+        );
+        assert!(
+            res_gplay
+                .hints
+                .plan_name
+                .as_deref()
+                .unwrap_or("")
+                .contains("Google AI Ultra (30 TB)"),
+            "gplay plan_name={:?}",
+            res_gplay.hints.plan_name
+        );
+        assert_eq!(res_gplay.hints.vendor.as_deref(), Some("Google One"));
+
+        // 3. Apple "Subscription Confirmed" WITHOUT promo -> falls back cleanly to Renewal Price
+        let apple_regular_html = r#"<html><head><title>Your Subscription is Confirmed</title></head><body>
+            <p>This email confirms your subscription purchase:</p>
+            <table>
+              <tr><td><b>App</b></td><td width="10"></td><td>Notion</td></tr>
+              <tr><td><b>Subscription</b></td><td width="10"></td><td>Plus Plan</td></tr>
+              <tr><td><b>Date of Purchase</b></td><td width="10"></td><td>10 October 2026</td></tr>
+              <tr><td><b>Renewal Price</b></td><td width="10"></td><td>₺349.99/month</td></tr>
+            </table>
+        </body></html>"#;
+        let res_reg = extract_real_html(apple_regular_html);
+        assert_eq!(res_reg.status, "matched");
+        let reg_amt = &res_reg.candidates[res_reg.adopt_amount_idx.unwrap()];
+        assert_eq!(reg_amt.value["currency"], "TRY");
+        assert_eq!(reg_amt.value["amount_text"], "349.99");
+        assert_eq!(res_reg.hints.vendor.as_deref(), Some("Notion"));
+
+        // 4. Apple "Subscription Confirmed" with FREE TRIAL must NOT adopt future Renewal Price as paid
+        let apple_trial_html = r#"<html><head><title>Your Subscription is Confirmed</title></head><body>
+            <p>This email confirms your subscription purchase:</p>
+            <p>Enjoy a 7-day free trial. You won't be charged until 17 October 2026.</p>
+            <table>
+              <tr><td><b>Renewal Price</b></td><td width="10"></td><td>₺349.99/month</td></tr>
+            </table>
+        </body></html>"#;
+        let res_trial = extract_real_html(apple_trial_html);
+        assert!(
+            res_trial.adopt_amount_idx.is_none(),
+            "free trial must not adopt future renewal price: {res_trial:?}"
         );
     }
 }
