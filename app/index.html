@@ -429,6 +429,54 @@
           </div>
         </div>
 
+        <div id="card-ai-assist" class="folio-card pad-24 stack-14" style="margin-top:16px">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <div>
+              <h3 class="folio-h3">AI 辅助识别（可选，默认关闭）</h3>
+              <p class="folio-p">优先对接本机 <code>127.0.0.1</code> 的 Ollama / LM Studio / llama.cpp；仅在你手动点击「AI 辅助预填」时处理当前单份账单，并强制与原文数字核对，绝不自动改账。</p>
+            </div>
+            <span id="ai-status-pill" class="micro-pill slate">未开启</span>
+          </div>
+          <form id="form-ai-config" class="stack-12">
+            <label class="check-row">
+              <input id="ai-enabled" type="checkbox">
+              <span>启用 AI 辅助识别（用于「待整理」与长尾/复杂变价账单的一键预填）</span>
+            </label>
+            <div class="chip-strip">
+              <span class="chip-strip-lbl">本机预设</span>
+              <button type="button" class="tap-chip" data-ai-preset-url="http://127.0.0.1:11434/v1/chat/completions" data-ai-preset-model="qwen2.5:3b">Ollama (11434)</button>
+              <button type="button" class="tap-chip" data-ai-preset-url="http://127.0.0.1:1234/v1/chat/completions" data-ai-preset-model="qwen2.5-3b-instruct">LM Studio (1234)</button>
+              <button type="button" class="tap-chip" data-ai-preset-url="http://127.0.0.1:8080/v1/chat/completions" data-ai-preset-model="local-model">llama.cpp (8080)</button>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>接口地址（OpenAI 兼容）</span>
+                <input id="ai-endpoint" type="url" placeholder="http://127.0.0.1:11434/v1/chat/completions">
+              </label>
+              <label class="field">
+                <span>模型名称</span>
+                <input id="ai-model" type="text" placeholder="如 qwen2.5:3b / gpt-4o-mini">
+              </label>
+            </div>
+            <label class="field">
+              <span>API Key（本机服务通常留空；加密保存，不会回显明文）</span>
+              <div class="input-row">
+                <input id="ai-api-key" type="password" autocomplete="off" placeholder="留空表示不修改或无需密钥">
+                <button type="button" id="btn-ai-clear-key" class="btn btn-ghost btn-sm hidden">清除已存密钥</button>
+              </div>
+            </label>
+            <label id="ai-remote-consent-row" class="check-row hidden">
+              <input id="ai-allow-remote" type="checkbox">
+              <span>我明确同意：仅在手动点击「AI 辅助预填」时，将当前单份账单的正文/OCR 文本通过 HTTPS 发送至上述远程接口</span>
+            </label>
+            <div class="btn-row">
+              <button id="btn-ai-save" class="btn btn-ink btn-sm" type="submit">保存 AI 配置</button>
+              <button id="btn-ai-test" class="btn btn-soft btn-sm" type="button">测试连接</button>
+            </div>
+            <div id="ai-config-result" class="inline-banner hidden"></div>
+          </form>
+        </div>
+
         <div id="card-security-rotate" class="folio-card pad-24 stack-14 hidden" style="margin-top:16px">
           <div>
             <h3 class="folio-h3">修改账本主密码</h3>

@@ -2208,6 +2208,134 @@ fn promo_stepup_auto_extracts_on_import_and_reextract_without_overwriting_human_
         .collect();
     assert_eq!(remaining_ids, vec![old_sid.as_str()]);
 
+    // 9. Optional AI Assist API: disabled by default, enforces remote consent/HTTPS, encrypts API key,
+    //    and grounds suggestions against source text via loopback mock server
+    let (st, ai_init_cfg) = api_json(addr, "GET", "/api/ai/config", &token, None);
+    assert_eq!(st, 200, "{ai_init_cfg}");
+    assert_eq!(ai_init_cfg["ai_config"]["enabled"], false);
+
+    // Refuses remote without explicit consent
+    let (st, ai_no_consent) = api_json(
+        addr,
+        "POST",
+        "/api/ai/config",
+        &token,
+        Some(json!({
+            "enabled": true,
+            "endpoint_url": "https://api.openai.com/v1",
+            "model": "gpt-4o-mini",
+            "allow_remote": false
+        })),
+    );
+    assert_eq!(st, 400, "{ai_no_consent}");
+    assert_eq!(ai_no_consent["error"], "remote_consent_required");
+
+    // Refuses remote plaintext HTTP even with consent
+    let (st, ai_remote_http) = api_json(
+        addr,
+        "POST",
+        "/api/ai/config",
+        &token,
+        Some(json!({
+            "enabled": true,
+            "endpoint_url": "http://api.example.com/v1",
+            "model": "gpt-4o-mini",
+            "allow_remote": true
+        })),
+    );
+    assert_eq!(st, 400, "{ai_remote_http}");
+    assert_eq!(ai_remote_http["error"], "remote_https_required");
+
+    // Start local loopback mock OpenAI-compatible server for test + extract
+    let mock_ai = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = mock_ai.local_addr().unwrap().port();
+    let mock_handle = std::thread::spawn(move || {
+        for req_idx in 0..2 {
+            let (mut s, _) = mock_ai.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = s.read(&mut buf);
+            let body = if req_idx == 0 {
+                json!({
+                    "model": "qwen2.5:3b",
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}]
+                })
+                .to_string()
+            } else {
+                let sug = json!({
+                    "is_paid_bill": true,
+                    "document_kind": "paid_receipt",
+                    "vendor": "Google One",
+                    "plan_name": "Google AI Pro (5 TB)",
+                    "asset_kind": "subscription",
+                    "billing_cycle": "monthly",
+                    "currency": "TRY",
+                    "amount_text": "699.99",
+                    "bill_date": "2026-11-25",
+                    "promo_cycles": 3,
+                    "regular_amount_text": "2049.99",
+                    "step_up_date": "2027-02-25",
+                    "evidence_excerpt": "You will be charged ₺699.99/month for 3 months, then ₺2,049.99/month."
+                })
+                .to_string();
+                json!({
+                    "model": "qwen2.5:3b",
+                    "choices": [{"message": {"role": "assistant", "content": sug}}]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let (st, ai_saved) = api_json(
+        addr,
+        "POST",
+        "/api/ai/config",
+        &token,
+        Some(json!({
+            "enabled": true,
+            "endpoint_url": format!("http://127.0.0.1:{mock_port}"),
+            "model": "qwen2.5:3b",
+            "api_key": "secret-ai-key-999",
+            "allow_remote": false
+        })),
+    );
+    assert_eq!(st, 200, "{ai_saved}");
+    assert_eq!(ai_saved["ai_config"]["enabled"], true);
+    assert_eq!(ai_saved["ai_config"]["has_api_key"], true);
+    assert!(
+        ai_saved["ai_config"].get("api_key").is_none(),
+        "API key must never be echoed back to UI"
+    );
+
+    let (st, ai_test) = api_json(addr, "POST", "/api/ai/test", &token, Some(json!({})));
+    assert_eq!(st, 200, "{ai_test}");
+    assert_eq!(ai_test["endpoint_kind"], "local");
+
+    let (st, ai_ext) = api_json(
+        addr,
+        "POST",
+        "/api/sources/ai-extract",
+        &token,
+        Some(json!({ "source_id": old_sid })),
+    );
+    assert_eq!(st, 200, "{ai_ext}");
+    assert_eq!(ai_ext["suggestion"]["currency"], "TRY");
+    assert_eq!(ai_ext["suggestion"]["amount_text"], "699.99");
+    assert_eq!(ai_ext["suggestion"]["regular_amount_text"], "2049.99");
+    assert_eq!(ai_ext["grounding"]["amount_grounded"], true);
+    assert_eq!(ai_ext["grounding"]["regular_amount_grounded"], true);
+    assert_eq!(ai_ext["grounding"]["date_grounded"], true);
+    assert!(ai_ext["grounding"]["warnings"].as_array().unwrap().is_empty());
+    mock_handle.join().unwrap();
+
     server.stop();
 }
 

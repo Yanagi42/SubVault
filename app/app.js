@@ -2064,6 +2064,7 @@
     attnEl.classList.toggle("rose", corruptedCount > 0);
 
     $("dock-nav-mail")?.classList.toggle("hidden", state.mailSyncSupported === false);
+    syncAiConfigUi(ws.ai_config);
     syncAccountDropdown(ws);
     renderAssetsPane(ws);
     if (state.activeNav === "calendar") renderCalendarPane(ws);
@@ -5253,7 +5254,11 @@
           <pre id="triage-fallback-text" class="code-sheet hidden" style="margin:12px 0 0"></pre>
         </div>
         <div class="folio-card pad-24">
-          <h3 class="folio-h3" style="margin-bottom:14px">补充信息</h3>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap">
+            <h3 class="folio-h3" style="margin:0">补充信息</h3>
+            <button type="button" id="btn-triage-ai-prefill" class="btn btn-soft btn-xs" title="使用已配置的本机或远程 AI 模型预填表单，并核对原文数字">${ws.ai_config?.enabled ? "AI 辅助预填" : "配置 AI 辅助"}</button>
+          </div>
+          <div id="triage-ai-banner" class="ai-assist-banner hidden"></div>
           ${conflictWarning ? `<div class="warning-note" style="margin-bottom:12px">${esc(conflictWarning)}</div>` : ""}
           ${reasonText && reasonText !== conflictWarning ? `<div class="triage-reason-note">${esc(reasonText)}</div>` : ""}
           ${amountCandHtml}
@@ -5454,6 +5459,77 @@
       }
     });
 
+    let aiSuggestedPromo = null;
+    $("btn-triage-ai-prefill")?.addEventListener("click", async () => {
+      if (!state.workspace?.ai_config?.enabled) {
+        navigateTo("security");
+        $("card-ai-assist")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        showToast("请先开启并保存本机或远程 AI 辅助配置", "ok");
+        return;
+      }
+      const btn = $("btn-triage-ai-prefill");
+      const banner = $("triage-ai-banner");
+      btn.disabled = true; btn.textContent = "AI 识别中…";
+      try {
+        const res = await api("POST", "/api/sources/ai-extract", { source_id: targetSid });
+        const sug = res.suggestion || {};
+        const gr = res.grounding || {};
+        if (sug.vendor) $("tr-vendor").value = sug.vendor;
+        if (sug.plan_name) $("tr-plan").value = sug.plan_name;
+        if (sug.asset_kind && ["subscription", "license", "hardware", "reimbursable", "general"].includes(sug.asset_kind)) {
+          chosenKind = sug.asset_kind;
+          pane.querySelectorAll("[data-tr-kind]").forEach((x) => x.classList.toggle("active", x.getAttribute("data-tr-kind") === chosenKind));
+        }
+        if (sug.billing_cycle && ["monthly", "yearly", "quarterly", "weekly", "one_time"].includes(sug.billing_cycle)) {
+          syncCycleUi(sug.billing_cycle);
+        }
+        if (sug.currency && [...$("tr-currency").options].some((o) => o.value === sug.currency)) {
+          $("tr-currency").value = sug.currency;
+        }
+        if (sug.amount_text) $("tr-amount").value = sug.amount_text;
+        if (sug.account_label) $("tr-account").value = sug.account_label;
+        if (sug.category) $("tr-category").value = sug.category;
+        if (sug.bill_date) $("tr-date").value = sug.bill_date;
+
+        aiSuggestedPromo = (sug.promo_cycles && sug.regular_amount_text && sug.amount_text && sug.regular_amount_text !== sug.amount_text)
+          ? {
+              cycles: Number(sug.promo_cycles),
+              introAmount: sug.amount_text,
+              regularAmount: sug.regular_amount_text,
+              currency: sug.currency || $("tr-currency").value || "CNY",
+              stepUpDate: sug.step_up_date || null,
+            }
+          : null;
+
+        const pills = [];
+        pills.push(`<span class="micro-pill ${res.is_loopback ? "green" : "slate"}">${res.is_loopback ? "本机模型" : "远程 HTTPS"} · ${esc(res.model || "")}</span>`);
+        if (sug.amount_text) {
+          pills.push(`<span class="micro-pill ${gr.amount_grounded ? "green" : "amber"}">${gr.amount_grounded ? "金额已核对原文" : "金额未匹配原文"}</span>`);
+        }
+        if (sug.bill_date) {
+          pills.push(`<span class="micro-pill ${gr.date_grounded ? "green" : "amber"}">${gr.date_grounded ? "日期已核对原文" : "日期未匹配原文"}</span>`);
+        }
+        const warnLines = Array.isArray(gr.warnings) ? gr.warnings : [];
+        const promoChkHtml = aiSuggestedPromo
+          ? `<label class="check-row" style="margin-top:2px"><input id="tr-ai-apply-promo" type="checkbox" checked><span>同时保存优惠变价：前 ${aiSuggestedPromo.cycles} 期 ${esc(aiSuggestedPromo.currency)} ${esc(aiSuggestedPromo.introAmount)} → ${aiSuggestedPromo.stepUpDate ? `${esc(aiSuggestedPromo.stepUpDate)} 起 ` : ""}${esc(aiSuggestedPromo.currency)} ${esc(aiSuggestedPromo.regularAmount)}</span></label>`
+          : "";
+        banner.className = `ai-assist-banner${warnLines.length ? " has-warn" : ""}`;
+        banner.innerHTML = `
+          <div class="ai-assist-pills">${pills.join("")}</div>
+          ${sug.evidence_excerpt ? `<div class="ai-assist-excerpt">${esc(sug.evidence_excerpt)}</div>` : ""}
+          ${warnLines.map((w) => `<div style="color:var(--amber);font-weight:600">${esc(w)}</div>`).join("")}
+          ${promoChkHtml}
+          <div style="color:var(--ink-3)">已预填下方表单，请对照左侧原件核对后点击「保存并切下一张」。</div>
+        `;
+        banner.classList.remove("hidden");
+        showToast("AI 已预填表单，请核对后保存", "ok");
+      } catch (err) {
+        showToast(err.message || "AI 辅助识别失败", "error");
+      } finally {
+        btn.disabled = false; btn.textContent = "AI 辅助预填";
+      }
+    });
+
     $("btn-triage-skip").addEventListener("click", () => { state.triageSkippedIds.add(item.source_id); syncTriageBadge(ws); renderTriagePane(ws); });
     $("form-triage").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -5487,6 +5563,26 @@
           payload.period_start = ps;
           payload.period_end = pe;
         }
+        if (aiSuggestedPromo && chosenKind === "subscription" && $("tr-ai-apply-promo")?.checked) {
+          const cur = $("tr-currency").value || aiSuggestedPromo.currency;
+          const bDate = $("tr-date").value || null;
+          payload.phases = [
+            {
+              phase_kind: cleanedAmt === "0.00" ? "trial" : "promo",
+              amount_text: cleanedAmt || aiSuggestedPromo.introAmount,
+              currency: cur,
+              starts_on: bDate,
+              ends_on: aiSuggestedPromo.stepUpDate || null,
+              cycle_count: aiSuggestedPromo.cycles,
+            },
+            {
+              phase_kind: "regular",
+              amount_text: aiSuggestedPromo.regularAmount,
+              currency: cur,
+              starts_on: aiSuggestedPromo.stepUpDate || null,
+            },
+          ];
+        }
         const snap = await api("POST", "/api/sources/save", payload);
         state.workspace = snap; renderWorkspace();
         if (getTriageQueue(snap).length === 0) { launchConfetti(); showToast("待整理项全部清空，干得漂亮", "ok"); }
@@ -5503,6 +5599,59 @@
   }
 
   // --- View E: Security & Dedup Attention ---
+  function isLoopbackAiUrl(rawUrl) {
+    const s = String(rawUrl || "").trim().toLowerCase();
+    if (!s) return true;
+    const m = s.match(/^https?:\/\/(\[[^\]]+\]|[^/:]+)/);
+    if (!m) return false;
+    const host = m[1].replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || host === "127.0.0.1" || host.startsWith("127.");
+  }
+
+  function syncAiRemoteConsentVisibility() {
+    const url = $("ai-endpoint")?.value || "";
+    const isLocal = isLoopbackAiUrl(url);
+    $("ai-remote-consent-row")?.classList.toggle("hidden", isLocal);
+  }
+
+  function syncAiConfigUi(aiCfg) {
+    const cfg = aiCfg || {
+      enabled: false,
+      endpoint_url: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5:3b",
+      allow_remote: false,
+      has_api_key: false,
+      is_loopback: true,
+    };
+    if ($("ai-enabled")) $("ai-enabled").checked = Boolean(cfg.enabled);
+    if ($("ai-endpoint") && document.activeElement !== $("ai-endpoint")) {
+      $("ai-endpoint").value = cfg.endpoint_url || "http://127.0.0.1:11434/v1/chat/completions";
+    }
+    if ($("ai-model") && document.activeElement !== $("ai-model")) {
+      $("ai-model").value = cfg.model || "qwen2.5:3b";
+    }
+    if ($("ai-allow-remote")) $("ai-allow-remote").checked = Boolean(cfg.allow_remote);
+    if ($("ai-api-key") && document.activeElement !== $("ai-api-key")) {
+      $("ai-api-key").value = "";
+      $("ai-api-key").placeholder = cfg.has_api_key ? "已加密保存（留空保持不变，输入新值可覆盖）" : "留空表示不修改或无需密钥";
+    }
+    $("btn-ai-clear-key")?.classList.toggle("hidden", !cfg.has_api_key);
+    const pill = $("ai-status-pill");
+    if (pill) {
+      if (!cfg.enabled) {
+        pill.className = "micro-pill slate";
+        pill.textContent = "未开启";
+      } else if (cfg.is_loopback) {
+        pill.className = "micro-pill green";
+        pill.textContent = "本机 AI 已启用";
+      } else {
+        pill.className = "micro-pill amber";
+        pill.textContent = "远程 HTTPS 已启用";
+      }
+    }
+    syncAiRemoteConsentVisibility();
+  }
+
   function renderSecurityAttention(ws) {
     const wrap = $("security-attention-wrap");
     const items = ws.items || [];
@@ -10235,6 +10384,84 @@
           : `校验未通过：${reasonText}${defectCount > 0 ? `（共 ${defectCount} 处异常）` : ""}`;
         resBox.classList.remove("hidden");
       } catch (err) { resBox.className = "inline-banner error"; resBox.textContent = err.message; resBox.classList.remove("hidden"); }
+    });
+
+    // Optional AI Assist configuration (loopback-first + explicit remote HTTPS opt-in)
+    document.querySelectorAll("[data-ai-preset-url]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if ($("ai-endpoint")) $("ai-endpoint").value = btn.getAttribute("data-ai-preset-url") || "";
+        if ($("ai-model")) $("ai-model").value = btn.getAttribute("data-ai-preset-model") || "";
+        syncAiRemoteConsentVisibility();
+      });
+    });
+    $("ai-endpoint")?.addEventListener("input", syncAiRemoteConsentVisibility);
+    $("btn-ai-clear-key")?.addEventListener("click", async () => {
+      try {
+        const res = await api("POST", "/api/ai/config", { clear_api_key: true });
+        if (state.workspace) state.workspace.ai_config = res.ai_config;
+        syncAiConfigUi(res.ai_config);
+        showToast("已清除保存的 AI API Key", "ok");
+      } catch (err) { showToast(err.message, "error"); }
+    });
+    $("btn-ai-test")?.addEventListener("click", async () => {
+      const btn = $("btn-ai-test");
+      const box = $("ai-config-result");
+      box?.classList.add("hidden");
+      btn.disabled = true; btn.textContent = "测试中…";
+      try {
+        const payload = {
+          endpoint_url: $("ai-endpoint")?.value.trim() || "",
+          model: $("ai-model")?.value.trim() || "",
+          allow_remote: Boolean($("ai-allow-remote")?.checked),
+        };
+        const rawKey = $("ai-api-key")?.value.trim() || "";
+        if (rawKey) payload.api_key = rawKey;
+        const res = await api("POST", "/api/ai/test", payload);
+        if (box) {
+          box.className = "inline-banner";
+          box.textContent = `连接成功：${res.is_loopback ? "本机模型" : "远程 HTTPS"} · ${res.model || payload.model}`;
+          box.classList.remove("hidden");
+        }
+      } catch (err) {
+        if (box) {
+          box.className = "inline-banner error";
+          box.textContent = err.message || "AI 服务连接失败";
+          box.classList.remove("hidden");
+        }
+      } finally { btn.disabled = false; btn.textContent = "测试连接"; }
+    });
+    $("form-ai-config")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("btn-ai-save");
+      const box = $("ai-config-result");
+      box?.classList.add("hidden");
+      btn.disabled = true; btn.textContent = "保存中…";
+      try {
+        const payload = {
+          enabled: Boolean($("ai-enabled")?.checked),
+          endpoint_url: $("ai-endpoint")?.value.trim() || "",
+          model: $("ai-model")?.value.trim() || "",
+          allow_remote: Boolean($("ai-allow-remote")?.checked),
+        };
+        const rawKey = $("ai-api-key")?.value.trim() || "";
+        if (rawKey) payload.api_key = rawKey;
+        const res = await api("POST", "/api/ai/config", payload);
+        if (state.workspace) state.workspace.ai_config = res.ai_config;
+        syncAiConfigUi(res.ai_config);
+        if (state.activeNav === "triage") renderTriagePane(state.workspace);
+        if (box) {
+          box.className = "inline-banner";
+          box.textContent = res.ai_config?.enabled ? "AI 辅助配置已加密保存并启用" : "AI 辅助配置已保存（当前未开启）";
+          box.classList.remove("hidden");
+        }
+        showToast("AI 配置已保存", "ok");
+      } catch (err) {
+        if (box) {
+          box.className = "inline-banner error";
+          box.textContent = err.message || "保存失败";
+          box.classList.remove("hidden");
+        }
+      } finally { btn.disabled = false; btn.textContent = "保存 AI 配置"; }
     });
     $("form-rotate-pass").addEventListener("submit", async (e) => {
       e.preventDefault();

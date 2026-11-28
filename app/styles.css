@@ -2002,6 +2002,10 @@ html[data-theme="night"] .ios-switch input:checked + .ios-slider::before { backg
 .filing-strip.batch-selected { border-color: rgba(208, 63, 78, 0.42); background: var(--rose-bg); }
 .stage-batch-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .stage-batch-confirm { margin-bottom: 10px; }
+.ai-assist-banner { padding: 11px 13px; border-radius: var(--r-md); background: var(--surface-tint); border: 1px solid var(--divider); font-size: 12px; display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.ai-assist-banner.has-warn { border-color: rgba(198, 127, 23, 0.35); background: var(--amber-bg); }
+.ai-assist-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ai-assist-excerpt { font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); background: var(--surface); border: 1px solid var(--divider); border-radius: var(--r-xs); padding: 6px 8px; word-break: break-word; }
 .attn-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 14px; border-radius: var(--r-md); background: var(--surface-tint); border: 1px solid var(--divider); }
 
 .inline-banner { padding: 9px 12px; border-radius: var(--r-sm); background: var(--green-bg); color: var(--green); font-size: 12px; font-weight: 600; word-break: break-all; }

@@ -1,3 +1,4 @@
+pub mod ai_assist;
 mod body;
 mod cli;
 mod crypto;

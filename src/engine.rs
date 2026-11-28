@@ -8264,6 +8264,34 @@ pub fn get_vault_preferences(
         .map_err(|err| unseen_db(err, "get_preferences"))
 }
 
+pub fn get_ai_assist_config(
+    vault: &Path,
+    auth: &AuthInput,
+) -> Result<crate::ai_assist::AiAssistConfig, Fail> {
+    let session = open_real_session(vault, auth)?;
+    store::get_ai_assist_config_with_cipher(&session.conn, &session.cipher)
+        .map_err(|err| unseen_db(err, "get_ai_config"))
+}
+
+pub fn save_ai_assist_config(
+    vault: &Path,
+    auth: &AuthInput,
+    mut cfg: crate::ai_assist::AiAssistConfig,
+) -> Result<crate::ai_assist::AiAssistConfig, Fail> {
+    let session = open_real_session(vault, auth)?;
+    cfg.updated_at = now_ms();
+    let tx = session
+        .conn
+        .unchecked_transaction()
+        .map_err(|err| db_fail(err, "ai_config_begin"))?;
+    store::upsert_ai_assist_config_with_cipher(&tx, &cfg, &session.cipher)
+        .map_err(|err| db_fail(err, "upsert_ai_config"))?;
+    tx.commit()
+        .map_err(|err| db_fail(err, "ai_config_commit"))?;
+    let _ = store::checkpoint(&session.conn);
+    Ok(cfg)
+}
+
 pub fn save_vault_preferences(
     req: SavePreferencesRequest,
 ) -> Result<store::VaultPreferences, Fail> {

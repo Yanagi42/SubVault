@@ -2159,6 +2159,54 @@ pub fn upsert_preferences_with_cipher(
     Ok(())
 }
 
+pub fn get_ai_assist_config_with_cipher(
+    conn: &Connection,
+    cipher: &VaultCipher,
+) -> rusqlite::Result<crate::ai_assist::AiAssistConfig> {
+    if !table_exists(conn, "vault_preferences")? {
+        return Ok(crate::ai_assist::AiAssistConfig::default());
+    }
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT value_json, updated_at FROM vault_preferences WHERE pref_key = 'ai_assist'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((stored_json, updated_at)) = row else {
+        return Ok(crate::ai_assist::AiAssistConfig::default());
+    };
+    let plain_json = cipher
+        .decrypt_field("vault_preferences", "ai_assist", "value_json", &stored_json)
+        .map_err(|err| cipher_tamper_sql_err(err.to_string()))?;
+    let val: serde_json::Value = serde_json::from_str(&plain_json).unwrap_or_default();
+    Ok(crate::ai_assist::AiAssistConfig::from_storage_json(
+        &val, updated_at,
+    ))
+}
+
+pub fn upsert_ai_assist_config_with_cipher(
+    conn: &Connection,
+    cfg: &crate::ai_assist::AiAssistConfig,
+    cipher: &VaultCipher,
+) -> rusqlite::Result<()> {
+    ensure_preferences_table(conn)?;
+    let payload = cfg.to_storage_json().to_string();
+    let enc_payload = cipher
+        .encrypt_field("vault_preferences", "ai_assist", "value_json", &payload)
+        .map_err(|err| cipher_tamper_sql_err(err.to_string()))?;
+    conn.execute(
+        "INSERT INTO vault_preferences(pref_key, value_json, user_edited, updated_at) \
+         VALUES ('ai_assist', ?1, 1, ?2) \
+         ON CONFLICT(pref_key) DO UPDATE SET \
+            value_json = excluded.value_json, \
+            user_edited = 1, \
+            updated_at = excluded.updated_at",
+        params![enc_payload, cfg.updated_at],
+    )?;
+    Ok(())
+}
+
 /// Format 6 only. First-class subscription plan entities & phased pricing schedules.
 /// Sensitive columns are AEAD-encrypted per `(table, row_id, column)` in passphrase mode.
 pub const SUBSCRIPTION_DDL: &str = r#"
