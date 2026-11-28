@@ -300,6 +300,14 @@
     heroFxOpen: false,
     simCutIds: new Set(),
     triageSkippedIds: new Set(),
+    triageBatchMode: false,
+    triageSelectedIds: new Set(),
+    triageBatchConfirm: false,
+    triageLastCheckedIdx: -1,
+    secondaryBatchMode: false,
+    secondarySelectedIds: new Set(),
+    secondaryBatchConfirm: false,
+    secondaryLastCheckedIdx: -1,
     selectedSourceId: null,
     activeDrawerTab: "edit",
     drawerCancelOpen: false,
@@ -1884,6 +1892,14 @@
     state.heroFxOpen = false;
     state.simCutIds.clear();
     state.triageSkippedIds.clear();
+    state.triageBatchMode = false;
+    state.triageSelectedIds.clear();
+    state.triageBatchConfirm = false;
+    state.triageLastCheckedIdx = -1;
+    state.secondaryBatchMode = false;
+    state.secondarySelectedIds.clear();
+    state.secondaryBatchConfirm = false;
+    state.secondaryLastCheckedIdx = -1;
     state.csvUiState.clear();
     state.selectedSourceId = null;
     state.drawerCancelOpen = false;
@@ -3457,19 +3473,183 @@
       ? `<div class="object-gallery ${gridClass}">${mainItems.map((it) => renderAssetCard(it, isWide)).join("")}</div>`
       : "";
 
+    if (secondaryItems.length === 0) {
+      state.secondaryBatchMode = false;
+      state.secondarySelectedIds.clear();
+      state.secondaryBatchConfirm = false;
+      state.secondaryLastCheckedIdx = -1;
+    } else if (state.secondaryBatchMode) {
+      const validSec = new Set(secondaryItems.map((i) => i.source_id));
+      for (const id of [...state.secondarySelectedIds]) {
+        if (!validSec.has(id)) state.secondarySelectedIds.delete(id);
+      }
+      if (state.secondarySelectedIds.size === 0) state.secondaryBatchConfirm = false;
+    }
+
+    const renderSecondaryBatchRow = (item, idx) => {
+      const ann = item.annotation || {};
+      const flags = item.status_flags || {};
+      const conflicts = getConflictFlags(item);
+      const title = ann.vendor || item.display_name;
+      const brand = brandStyleFor(title);
+      const reasonText = describeExtractionReason(item);
+      let meta = "";
+      let badgeHtml = "";
+      if (flags.is_csv_statement) {
+        meta = `${item.display_name} · ${item.csv_row_count || 0} 条流水`;
+        badgeHtml = `<span class="micro-pill slate">CSV 流水</span>`;
+      } else if (isActiveCreditWarning(item)) {
+        meta = `${item.display_name} · ${formatBytes(item.byte_length)}`;
+        badgeHtml = `<span class="micro-pill amber">退款 / 未付</span>`;
+      } else {
+        meta = `${item.display_name} · ${formatBytes(item.byte_length)}${reasonText ? ` · ${reasonText}` : ""}`;
+        badgeHtml = `<span class="micro-pill amber">${conflicts.hasAnyConflict ? "待确认" : "缺少金额"}</span>`;
+      }
+      const checked = state.secondarySelectedIds.has(item.source_id);
+      return `
+        <div class="filing-strip ${checked ? "batch-selected" : ""}" data-sec-batch-sid="${esc(item.source_id)}" data-sec-batch-idx="${idx}" role="checkbox" aria-checked="${checked ? "true" : "false"}" tabindex="0">
+          <div class="filing-left">
+            <input type="checkbox" class="batch-check" data-sec-chk="${esc(item.source_id)}" ${checked ? "checked" : ""} aria-label="选择 ${esc(title)}">
+            <div class="brand-badge brand-badge-sm" style="background:${brand.bg}">${esc(brand.mark)}</div>
+            <div style="min-width:0">
+              <div class="filing-title">${esc(title)}</div>
+              <div class="filing-meta sensitive">${esc(meta)}</div>
+            </div>
+          </div>
+          <div class="filing-right">
+            ${badgeHtml}
+            <button type="button" class="btn btn-ghost btn-xs" data-sec-preview-sid="${esc(item.source_id)}">查看</button>
+          </div>
+        </div>
+      `;
+    };
+
+    const secSelCount = state.secondarySelectedIds.size;
+    const secAllSelected = secondaryItems.length > 0 && secSelCount === secondaryItems.length;
+    const secondaryHeadActions = state.secondaryBatchMode
+      ? `
+        <div class="stage-batch-bar">
+          <span style="font-size:12px;color:var(--ink-3)">已选 <strong>${secSelCount}</strong> / ${secondaryItems.length} 项</span>
+          <button type="button" id="btn-sec-toggle-all" class="btn btn-ghost btn-xs">${secAllSelected ? "取消全选" : "全选"}</button>
+          <button type="button" id="btn-sec-ask-delete" class="btn btn-rose btn-xs" ${secSelCount === 0 ? "disabled" : ""}>删除已选 (${secSelCount})</button>
+          <button type="button" id="btn-sec-exit-batch" class="btn btn-soft btn-xs">完成</button>
+        </div>
+      `
+      : `<button type="button" id="btn-sec-enter-batch" class="btn btn-ghost btn-xs">批量清理</button>`;
+
+    const secondaryConfirmHtml = state.secondaryBatchMode && state.secondaryBatchConfirm && secSelCount > 0
+      ? `
+        <div class="delete-confirm stage-batch-confirm">
+          <span>确定永久删除已选的 ${secSelCount} 份记录和对应的加密原件吗？此操作不可撤销。</span>
+          <div class="btn-row">
+            <button type="button" id="btn-sec-cancel-delete" class="btn btn-ghost btn-sm">取消</button>
+            <button type="button" id="btn-sec-confirm-delete" class="btn btn-rose btn-sm">确认删除 ${secSelCount} 份</button>
+          </div>
+        </div>
+      `
+      : "";
+
     const secondaryHtml = secondaryItems.length
       ? `
         <div class="stage-section" ${mainItems.length === 0 ? 'style="margin-top:0"' : ""}>
           <div class="stage-section-head">
             <span class="stage-section-title">${esc(secondaryLabel)} <span class="micro-pill slate">${secondaryItems.length}</span></span>
+            ${secondaryHeadActions}
           </div>
-          <div class="filing-list">${secondaryItems.map(renderFilingStripRow).join("")}</div>
+          ${secondaryConfirmHtml}
+          <div class="filing-list">${state.secondaryBatchMode ? secondaryItems.map(renderSecondaryBatchRow).join("") : secondaryItems.map(renderFilingStripRow).join("")}</div>
         </div>
       `
       : "";
 
     stage.innerHTML = `${primaryHtml}${secondaryHtml}`;
     bindStageActions(stage);
+
+    if (secondaryItems.length > 0) {
+      $("btn-sec-enter-batch")?.addEventListener("click", () => {
+        state.secondaryBatchMode = true;
+        state.secondarySelectedIds.clear();
+        state.secondaryBatchConfirm = false;
+        state.secondaryLastCheckedIdx = -1;
+        renderAssetsPane(state.workspace);
+      });
+      $("btn-sec-exit-batch")?.addEventListener("click", () => {
+        state.secondaryBatchMode = false;
+        state.secondarySelectedIds.clear();
+        state.secondaryBatchConfirm = false;
+        state.secondaryLastCheckedIdx = -1;
+        renderAssetsPane(state.workspace);
+      });
+      $("btn-sec-toggle-all")?.addEventListener("click", () => {
+        if (secAllSelected) {
+          state.secondarySelectedIds.clear();
+        } else {
+          secondaryItems.forEach((it) => state.secondarySelectedIds.add(it.source_id));
+        }
+        state.secondaryBatchConfirm = false;
+        renderAssetsPane(state.workspace);
+      });
+      $("btn-sec-ask-delete")?.addEventListener("click", () => {
+        if (state.secondarySelectedIds.size === 0) return;
+        state.secondaryBatchConfirm = true;
+        renderAssetsPane(state.workspace);
+      });
+      $("btn-sec-cancel-delete")?.addEventListener("click", () => {
+        state.secondaryBatchConfirm = false;
+        renderAssetsPane(state.workspace);
+      });
+      $("btn-sec-confirm-delete")?.addEventListener("click", async () => {
+        const ids = [...state.secondarySelectedIds];
+        if (!ids.length) return;
+        const btn = $("btn-sec-confirm-delete");
+        btn.disabled = true; btn.textContent = "删除中…";
+        try {
+          await deleteSourcesBatch(ids);
+        } catch (err) {
+          showToast(err.message || "批量删除失败", "error");
+          btn.disabled = false; btn.textContent = `确认删除 ${ids.length} 份`;
+        }
+      });
+      if (state.secondaryBatchMode) {
+        const toggleSecRow = (sid, idx, shiftKey) => {
+          const wantChecked = !state.secondarySelectedIds.has(sid);
+          if (shiftKey && state.secondaryLastCheckedIdx >= 0 && state.secondaryLastCheckedIdx < secondaryItems.length) {
+            const [lo, hi] = [Math.min(state.secondaryLastCheckedIdx, idx), Math.max(state.secondaryLastCheckedIdx, idx)];
+            for (let k = lo; k <= hi; k += 1) {
+              if (wantChecked) state.secondarySelectedIds.add(secondaryItems[k].source_id);
+              else state.secondarySelectedIds.delete(secondaryItems[k].source_id);
+            }
+          } else {
+            if (wantChecked) state.secondarySelectedIds.add(sid);
+            else state.secondarySelectedIds.delete(sid);
+          }
+          state.secondaryLastCheckedIdx = idx;
+          state.secondaryBatchConfirm = false;
+          renderAssetsPane(state.workspace);
+        };
+        stage.querySelectorAll("[data-sec-preview-sid]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const found = (state.workspace.items || []).find((i) => i.source_id === btn.getAttribute("data-sec-preview-sid"));
+            if (found) openDrawer(found);
+          });
+        });
+        stage.querySelectorAll("[data-sec-batch-sid]").forEach((row) => {
+          const sid = row.getAttribute("data-sec-batch-sid");
+          const idx = Number(row.getAttribute("data-sec-batch-idx"));
+          row.addEventListener("click", (e) => {
+            if (e.target.closest("[data-sec-preview-sid]")) return;
+            toggleSecRow(sid, idx, e.shiftKey);
+          });
+          row.addEventListener("keydown", (e) => {
+            if ((e.key === " " || e.key === "Enter") && e.target === row) {
+              e.preventDefault();
+              toggleSecRow(sid, idx, e.shiftKey);
+            }
+          });
+        });
+      }
+    }
   }
 
   function csvRowDirectionMeta(r) {
@@ -4749,31 +4929,210 @@
   }
 
   // --- View D: Light-Table Triage ---
-  function getTriageQueue(ws) {
+  async function deleteSourcesBatch(sourceIds) {
+    const cleanIds = [...new Set((sourceIds || []).filter(Boolean))];
+    if (!cleanIds.length) return;
+    const snap = await api("POST", "/api/sources/delete", { source_ids: cleanIds, today: localTodayStr() });
+    const removedSet = new Set(cleanIds);
+    for (const id of removedSet) {
+      state.triageSkippedIds.delete(id);
+      state.triageSelectedIds.delete(id);
+      state.secondarySelectedIds.delete(id);
+    }
+    state.triageBatchConfirm = false;
+    state.secondaryBatchConfirm = false;
+    state.triageLastCheckedIdx = -1;
+    state.secondaryLastCheckedIdx = -1;
+    if (state.selectedSourceId && removedSet.has(state.selectedSourceId)) {
+      closeDrawer();
+    }
+    state.workspace = snap;
+    renderWorkspace();
+    const removed = Number(snap.removed_count ?? cleanIds.length);
+    showToast(removed === 1 ? "已删除该文件" : `已删除 ${removed} 份记录及原件`, "ok");
+  }
+
+  function getAllTriageItems(ws) {
     return (ws.items || []).filter((i) => {
       const f = i.status_flags || {};
       const conflicts = getConflictFlags(i);
-      return (f.needs_manual_entry || conflicts.hasAnyConflict) && !state.triageSkippedIds.has(i.source_id);
+      return Boolean(f.needs_manual_entry || conflicts.hasAnyConflict);
     });
+  }
+
+  function getTriageQueue(ws) {
+    return getAllTriageItems(ws).filter((i) => !state.triageSkippedIds.has(i.source_id));
   }
 
   function renderTriagePane(ws) {
     const pane = $("pane-triage");
+    const allPending = getAllTriageItems(ws);
     const queue = getTriageQueue(ws);
+    if (allPending.length === 0) {
+      state.triageBatchMode = false;
+      state.triageSelectedIds.clear();
+      state.triageBatchConfirm = false;
+      state.triageLastCheckedIdx = -1;
+    }
+
+    if (state.triageBatchMode && allPending.length > 0) {
+      if (state.activeNav === "triage") markScene(`triage|batch|${allPending.length}`);
+      const validIds = new Set(allPending.map((i) => i.source_id));
+      for (const id of [...state.triageSelectedIds]) {
+        if (!validIds.has(id)) state.triageSelectedIds.delete(id);
+      }
+      if (state.triageSelectedIds.size === 0) state.triageBatchConfirm = false;
+      const selCount = state.triageSelectedIds.size;
+      const allSelected = selCount === allPending.length;
+
+      const rowsHtml = allPending.map((it, idx) => {
+        const ann = it.annotation || {};
+        const conflicts = getConflictFlags(it);
+        const title = ann.vendor || it.display_name;
+        const brand = brandStyleFor(title);
+        const reasonText = describeExtractionReason(it);
+        const isSkipped = state.triageSkippedIds.has(it.source_id);
+        const checked = state.triageSelectedIds.has(it.source_id);
+        const meta = [
+          it.display_name !== title ? it.display_name : "",
+          formatBytes(it.byte_length),
+          reasonText || (conflicts.hasAnyConflict ? "检测到多个候选待确认" : "尚未记录金额"),
+        ].filter(Boolean).join(" · ");
+        return `
+          <div class="filing-strip ${checked ? "batch-selected" : ""}" data-tr-batch-sid="${esc(it.source_id)}" data-tr-batch-idx="${idx}" role="checkbox" aria-checked="${checked ? "true" : "false"}" tabindex="0">
+            <div class="filing-left">
+              <input type="checkbox" class="batch-check" ${checked ? "checked" : ""} aria-label="选择 ${esc(title)}">
+              <div class="brand-badge brand-badge-sm" style="background:${brand.bg}">${esc(brand.mark)}</div>
+              <div style="min-width:0">
+                <div class="filing-title">${esc(title)}</div>
+                <div class="filing-meta sensitive">${esc(meta)}</div>
+              </div>
+            </div>
+            <div class="filing-right">
+              ${isSkipped ? `<span class="micro-pill slate">已跳过</span>` : ""}
+              <span class="micro-pill amber">${conflicts.hasAnyConflict ? "待确认" : "缺少金额"}</span>
+              <button type="button" class="btn btn-ghost btn-xs" data-tr-preview-sid="${esc(it.source_id)}">查看</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      const confirmHtml = state.triageBatchConfirm && selCount > 0
+        ? `
+          <div class="delete-confirm triage-top-confirm">
+            <span>确定永久删除已选的 ${selCount} 份待处理记录和对应的加密原件吗？此操作不可撤销。</span>
+            <div class="btn-row">
+              <button type="button" id="btn-tr-batch-cancel" class="btn btn-ghost btn-sm">取消</button>
+              <button type="button" id="btn-tr-batch-confirm" class="btn btn-rose btn-sm">确认删除 ${selCount} 份</button>
+            </div>
+          </div>
+        `
+        : "";
+
+      pane.innerHTML = `
+        <div class="folio-card triage-bar">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span class="micro-pill amber">共 ${allPending.length} 份待处理</span>
+            <strong>勾选要清理的文件</strong>
+            <span style="font-size:12px;color:var(--ink-3)">已选 ${selCount} 项 · 支持 Shift 连选</span>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-tr-batch-all" class="btn btn-ghost btn-sm">${allSelected ? "取消全选" : "全选全部"}</button>
+            <button type="button" id="btn-tr-batch-delete" class="btn btn-rose btn-sm" ${selCount === 0 ? "disabled" : ""}>删除已选 (${selCount})</button>
+            <button type="button" id="btn-tr-batch-exit" class="btn btn-soft btn-sm">返回逐条整理</button>
+          </div>
+        </div>
+        ${confirmHtml}
+        <div class="batch-list">${rowsHtml}</div>
+      `;
+
+      $("btn-tr-batch-all").addEventListener("click", () => {
+        if (allSelected) state.triageSelectedIds.clear();
+        else allPending.forEach((it) => state.triageSelectedIds.add(it.source_id));
+        state.triageBatchConfirm = false;
+        renderTriagePane(state.workspace);
+      });
+      $("btn-tr-batch-exit").addEventListener("click", () => {
+        state.triageBatchMode = false;
+        state.triageBatchConfirm = false;
+        renderTriagePane(state.workspace);
+      });
+      $("btn-tr-batch-delete").addEventListener("click", () => {
+        if (state.triageSelectedIds.size === 0) return;
+        state.triageBatchConfirm = true;
+        renderTriagePane(state.workspace);
+      });
+      $("btn-tr-batch-cancel")?.addEventListener("click", () => {
+        state.triageBatchConfirm = false;
+        renderTriagePane(state.workspace);
+      });
+      $("btn-tr-batch-confirm")?.addEventListener("click", async () => {
+        const ids = [...state.triageSelectedIds];
+        if (!ids.length) return;
+        const btn = $("btn-tr-batch-confirm");
+        btn.disabled = true; btn.textContent = "删除中…";
+        try {
+          await deleteSourcesBatch(ids);
+        } catch (err) {
+          showToast(err.message || "批量删除失败", "error");
+          btn.disabled = false; btn.textContent = `确认删除 ${ids.length} 份`;
+        }
+      });
+      const toggleRow = (sid, idx, shiftKey) => {
+        const wantChecked = !state.triageSelectedIds.has(sid);
+        if (shiftKey && state.triageLastCheckedIdx >= 0 && state.triageLastCheckedIdx < allPending.length) {
+          const [lo, hi] = [Math.min(state.triageLastCheckedIdx, idx), Math.max(state.triageLastCheckedIdx, idx)];
+          for (let k = lo; k <= hi; k += 1) {
+            if (wantChecked) state.triageSelectedIds.add(allPending[k].source_id);
+            else state.triageSelectedIds.delete(allPending[k].source_id);
+          }
+        } else {
+          if (wantChecked) state.triageSelectedIds.add(sid);
+          else state.triageSelectedIds.delete(sid);
+        }
+        state.triageLastCheckedIdx = idx;
+        state.triageBatchConfirm = false;
+        renderTriagePane(state.workspace);
+      };
+      pane.querySelectorAll("[data-tr-preview-sid]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const found = (state.workspace.items || []).find((i) => i.source_id === btn.getAttribute("data-tr-preview-sid"));
+          if (found) openDrawer(found);
+        });
+      });
+      pane.querySelectorAll("[data-tr-batch-sid]").forEach((row) => {
+        const sid = row.getAttribute("data-tr-batch-sid");
+        const idx = Number(row.getAttribute("data-tr-batch-idx"));
+        row.addEventListener("click", (e) => {
+          if (e.target.closest("[data-tr-preview-sid]")) return;
+          toggleRow(sid, idx, e.shiftKey);
+        });
+        row.addEventListener("keydown", (e) => {
+          if ((e.key === " " || e.key === "Enter") && e.target === row) {
+            e.preventDefault();
+            toggleRow(sid, idx, e.shiftKey);
+          }
+        });
+      });
+      return;
+    }
+
     if (state.activeNav === "triage") markScene(`triage|${queue[0]?.source_id || "done"}`);
     if (!queue.length) {
-      const skipped = state.triageSkippedIds.size;
+      const skipped = allPending.length;
       pane.innerHTML = `
         <div class="empty-gallery">
           <div class="empty-emblem twinkle" style="background:var(--green-bg);color:var(--green)">${ICO.sparkle}</div>
-          <h3>待处理项已清空</h3>
+          <h3>${skipped > 0 ? "其余待处理项已跳过" : "待处理项已清空"}</h3>
           <p>以后导入扫描件、截图或金额有歧义的账单时，可以在这里对照原件补充信息。</p>
           <div class="btn-row" style="justify-content:center">
-            ${skipped > 0 ? `<button type="button" id="btn-reset-skip" class="btn btn-soft btn-sm">重新查看跳过的 ${skipped} 项</button>` : `<button type="button" id="btn-back-assets" class="btn btn-ink btn-sm">返回账本</button>`}
+            ${skipped > 0 ? `<button type="button" id="btn-reset-skip" class="btn btn-soft btn-sm">重新查看跳过的 ${skipped} 项</button><button type="button" id="btn-triage-batch-from-empty" class="btn btn-ghost btn-sm">批量清理 (${skipped})</button>` : `<button type="button" id="btn-back-assets" class="btn btn-ink btn-sm">返回账本</button>`}
           </div>
         </div>
       `;
       if ($("btn-reset-skip")) $("btn-reset-skip").addEventListener("click", () => { state.triageSkippedIds.clear(); syncTriageBadge(ws); renderTriagePane(ws); });
+      if ($("btn-triage-batch-from-empty")) $("btn-triage-batch-from-empty").addEventListener("click", () => { state.triageBatchMode = true; state.triageSelectedIds.clear(); renderTriagePane(ws); });
       if ($("btn-back-assets")) $("btn-back-assets").addEventListener("click", () => navigateTo("assets", "all"));
       return;
     }
@@ -4865,7 +5224,18 @@
           <strong>${esc(item.display_name)}</strong>
           <span style="font-size:12px;color:var(--ink-3)">填完按 Enter 自动切下一张</span>
         </div>
-        <button type="button" id="btn-triage-skip" class="btn btn-ghost btn-sm">暂时跳过</button>
+        <div class="btn-row">
+          <button type="button" id="btn-triage-batch-open" class="btn btn-soft btn-sm">批量清理${allPending.length > 1 ? ` (${allPending.length})` : ""}</button>
+          <button type="button" id="btn-triage-skip" class="btn btn-ghost btn-sm">暂时跳过</button>
+          <button type="button" id="btn-triage-top-delete" class="btn btn-ghost btn-sm" style="color:var(--rose)">删除此条</button>
+        </div>
+      </div>
+      <div id="tr-top-delete-confirm" class="delete-confirm triage-top-confirm hidden">
+        <span>确定永久删除「${esc(item.display_name)}」和对应的加密原件吗？</span>
+        <div class="btn-row">
+          <button type="button" id="btn-tr-top-cancel-delete" class="btn btn-ghost btn-sm">取消</button>
+          <button type="button" id="btn-tr-top-confirm-delete" class="btn btn-rose btn-sm">确认删除</button>
+        </div>
       </div>
       <div class="triage-split">
         <div class="folio-card pad-24">
@@ -5035,6 +5405,30 @@
       pane.querySelectorAll("[data-tr-pick-ps]").forEach((x) => x.classList.toggle("active", x === b));
     }));
 
+    $("btn-triage-batch-open")?.addEventListener("click", () => {
+      state.triageBatchMode = true;
+      state.triageSelectedIds.clear();
+      state.triageBatchConfirm = false;
+      state.triageLastCheckedIdx = -1;
+      renderTriagePane(state.workspace);
+    });
+    $("btn-triage-top-delete")?.addEventListener("click", () => {
+      $("tr-top-delete-confirm")?.classList.remove("hidden");
+    });
+    $("btn-tr-top-cancel-delete")?.addEventListener("click", () => {
+      $("tr-top-delete-confirm")?.classList.add("hidden");
+    });
+    $("btn-tr-top-confirm-delete")?.addEventListener("click", async () => {
+      const btn = $("btn-tr-top-confirm-delete");
+      btn.disabled = true; btn.textContent = "删除中…";
+      try {
+        await deleteSourcesBatch([targetSid]);
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false; btn.textContent = "确认删除";
+      }
+    });
+
     $("btn-tr-ask-delete").addEventListener("click", () => {
       $("btn-tr-ask-delete").classList.add("hidden");
       $("tr-delete-confirm").classList.remove("hidden");
@@ -5047,10 +5441,7 @@
       const btn = $("btn-tr-confirm-delete");
       btn.disabled = true; btn.textContent = "删除中…";
       try {
-        const snap = await api("POST", "/api/sources/delete", { source_id: targetSid, today: localTodayStr() });
-        state.workspace = snap;
-        renderWorkspace();
-        showToast("已删除该文件", "ok");
+        await deleteSourcesBatch([targetSid]);
       } catch (err) {
         showToast(err.message, "error");
         btn.disabled = false; btn.textContent = "确认删除";

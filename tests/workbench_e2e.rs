@@ -2149,6 +2149,65 @@ fn promo_stepup_auto_extracts_on_import_and_reextract_without_overwriting_human_
     assert_eq!(upgraded_sub["phases"][1]["amount_text"], "2049.99");
     assert_eq!(upgraded_sub["phase_transition_date"], "2027-02-25");
 
+    // 8. Batch delete via POST /api/sources/delete { source_ids: [...] } removes selected pending sources atomically
+    let pending_a = "<html><body><p>Welcome newsletter without billing amount A</p></body></html>";
+    let pending_b = "<html><body><p>Welcome newsletter without billing amount B</p></body></html>";
+    let (st, imp_pa) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "pending-a.html",
+            "content_base64": B64.encode(pending_a.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_pa}");
+    let pa_sid = imp_pa["result"]["source_id"].as_str().unwrap().to_string();
+    let (st, imp_pb) = api_json(
+        addr,
+        "POST",
+        "/api/import",
+        &token,
+        Some(json!({
+            "filename": "pending-b.html",
+            "content_base64": B64.encode(pending_b.as_bytes())
+        })),
+    );
+    assert_eq!(st, 200, "{imp_pb}");
+    let pb_sid = imp_pb["result"]["source_id"].as_str().unwrap().to_string();
+
+    // Reject empty batch
+    let (st, empty_del) = api_json(
+        addr,
+        "POST",
+        "/api/sources/delete",
+        &token,
+        Some(json!({ "source_ids": [] })),
+    );
+    assert_eq!(st, 400, "{empty_del}");
+
+    // Delete both pending items in one request (deduping repeated ID) while keeping `old_sid` intact
+    let (st, batch_del) = api_json(
+        addr,
+        "POST",
+        "/api/sources/delete",
+        &token,
+        Some(json!({
+            "source_ids": [pa_sid, pb_sid, pa_sid],
+            "today": "2026-11-28"
+        })),
+    );
+    assert_eq!(st, 200, "{batch_del}");
+    assert_eq!(batch_del["removed_count"], 2, "{batch_del}");
+    let remaining_ids: Vec<&str> = batch_del["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["source_id"].as_str())
+        .collect();
+    assert_eq!(remaining_ids, vec![old_sid.as_str()]);
+
     server.stop();
 }
 

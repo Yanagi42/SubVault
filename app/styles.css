@@ -1994,8 +1994,14 @@ html[data-theme="night"] .ios-switch input:checked + .ios-slider::before { backg
 .page-intro h2 { margin: 4px 0 4px; font-size: 22px; font-weight: 800; letter-spacing: -0.025em; }
 .page-intro p { margin: 0; font-size: 13px; color: var(--ink-2); }
 
-.triage-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; margin-bottom: 16px; }
+.triage-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 20px; margin-bottom: 16px; }
+.triage-top-confirm { margin: -8px 0 16px; }
 .triage-split { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; align-items: start; }
+.batch-list { display: flex; flex-direction: column; gap: 8px; }
+.batch-check { width: 16px; height: 16px; accent-color: var(--rose); cursor: pointer; flex-shrink: 0; margin: 0; }
+.filing-strip.batch-selected { border-color: rgba(208, 63, 78, 0.42); background: var(--rose-bg); }
+.stage-batch-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stage-batch-confirm { margin-bottom: 10px; }
 .attn-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 14px; border-radius: var(--r-md); background: var(--surface-tint); border: 1px solid var(--divider); }
 
 .inline-banner { padding: 9px 12px; border-radius: var(--r-sm); background: var(--green-bg); color: var(--green); font-size: 12px; font-weight: 600; word-break: break-all; }

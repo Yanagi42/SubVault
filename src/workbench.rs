@@ -4845,13 +4845,30 @@ fn api_source_delete(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let source_id = body["source_id"].as_str().unwrap_or("").trim().to_string();
-    if source_id.is_empty() {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    if let Some(arr) = body.get("source_ids").and_then(Value::as_array) {
+        if arr.len() > 500 {
+            return HttpResponse::error(400, "too_many_sources", "单次最多批量删除 500 条记录");
+        }
+        for v in arr {
+            let sid = v.as_str().unwrap_or("").trim();
+            if !sid.is_empty() && seen.insert(sid.to_string()) {
+                ids.push(sid.to_string());
+            }
+        }
+    } else {
+        let source_id = body["source_id"].as_str().unwrap_or("").trim().to_string();
+        if !source_id.is_empty() {
+            ids.push(source_id);
+        }
+    }
+    if ids.is_empty() {
         return HttpResponse::error(400, "source_id_required", "缺少要移出的记录编号");
     }
     let today_days = resolve_today_days(Some(req), Some(&body));
     with_active(state, |active| {
-        let removed = match engine::delete_sources(&active.path, &[source_id], &active.auth()) {
+        let removed = match engine::delete_sources(&active.path, &ids, &active.auth()) {
             Ok(n) => n,
             Err(fail) => return map_engine_error(&fail.into_report()),
         };
