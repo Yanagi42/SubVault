@@ -309,6 +309,14 @@ fn workbench_security_and_complete_end_to_end_user_workflow() {
     let red_text = red["redacted_text"].as_str().unwrap();
     assert!(!red_text.contains("user@company.example"));
     assert!(!red_text.contains("OpenAI"));
+    assert_eq!(red["input_kind"], "html");
+    let red_preview = red["preview_html"]
+        .as_str()
+        .expect("HTML source redact response should include preview_html");
+    assert!(red_preview.contains("Content-Security-Policy"));
+    assert!(red_preview.contains("sv-rp-"));
+    assert!(!red_preview.contains("user@company.example"));
+    assert!(!red_preview.contains("OpenAI"));
 
     // 6. Excel UTF-8 BOM CSV export + ZIP plaintext ack gate + verified directory export
     let (status, _, excel_bytes) =

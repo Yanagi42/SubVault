@@ -5336,7 +5336,9 @@ fn api_source_redact(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             200,
             json!({
                 "ok": true,
+                "input_kind": rep.body["input_kind"].as_str().unwrap_or("text"),
                 "redacted_text": rep.body["redacted_text"].as_str().unwrap_or(""),
+                "preview_html": rep.body.get("preview_html").and_then(Value::as_str),
                 "counts": rep.body["counts"],
                 "total_redactions": total,
                 "redacted_lines": rep.body["redacted_lines"],

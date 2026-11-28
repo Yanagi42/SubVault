@@ -4851,6 +4851,7 @@
 
     const previewActions = `
       <div class="btn-row">
+        <button type="button" id="btn-triage-redact" class="btn btn-soft btn-sm">脱敏导出</button>
         <button type="button" id="btn-triage-dl-raw" class="btn btn-soft btn-sm">下载原件</button>
         ${hasRichPreview && !isImage && !isHeic ? `<button type="button" id="btn-triage-toggle-text" class="btn btn-ghost btn-sm">查看纯文本</button>` : ""}
       </div>
@@ -4942,6 +4943,9 @@
     `;
 
     const targetSid = item.source_id;
+    $("btn-triage-redact")?.addEventListener("click", () => {
+      openDrawer(item, "redact");
+    });
     $("btn-triage-dl-raw").addEventListener("click", () => {
       downloadAuthedFile(`/api/sources/${encodeURIComponent(targetSid)}/raw?download=1`, item.display_name);
     });
@@ -5196,8 +5200,21 @@
     state.drawerCancelOpen = false;
     state.textViewActive = false;
     state.lastRedactedText = "";
+    state.lastRedactedHtml = null;
+    state.lastRedactedSourceId = null;
+    state.lastRedactedLines = [];
+    state.lastRedactedCounts = null;
+    state.redactViewMode = "visual";
+    state.redactUntouchedOnly = false;
     $("redact-result-wrap").classList.add("hidden");
     $("redact-custom-terms").value = "";
+    if ($("chk-redact-untouched")) $("chk-redact-untouched").checked = false;
+    if ($("redact-visual-wrap")) $("redact-visual-wrap").innerHTML = "";
+    if ($("redact-text-wrap")) $("redact-text-wrap").innerHTML = "";
+    if ($("redact-raw-wrap")) {
+      $("redact-raw-wrap").innerHTML = "";
+      delete $("redact-raw-wrap").dataset.rawLoadedSid;
+    }
     $("delete-confirm-bar").classList.add("hidden");
     $("btn-ask-delete-item").classList.remove("hidden");
     $("drawer-backdrop").classList.remove("hidden", "closing");
@@ -5244,6 +5261,10 @@
     ["summary", "edit", "evidence", "csv", "history", "redact"].forEach((n) => $(`dpane-${n}`).classList.toggle("hidden", n !== tab));
     if (tab === "evidence" && state.selectedSourceId) {
       loadEvidencePreview(state.selectedSourceId);
+    } else if (tab === "redact" && state.selectedSourceId) {
+      if (state.lastRedactedSourceId !== state.selectedSourceId) {
+        runSourceRedaction();
+      }
     } else if (tab === "summary" && state.selectedSourceId) {
       const box = $("dpane-summary");
       if (box.dataset.previewLoadedSid !== state.selectedSourceId) {
@@ -5253,6 +5274,156 @@
           loadAuthedPreviewInto(box.querySelector("[data-ds-preview]"), item);
         }
       }
+    }
+  }
+
+  function classifyRedactToken(tok) {
+    if (tok.startsWith("[REDACTED_TERM_")) return "rpill-term";
+    if (tok.startsWith("[REDACTED_FIELD_")) return "rpill-field";
+    if (tok.startsWith("[REDACTED_EMAIL_")) return "rpill-email";
+    if (tok.startsWith("[REDACTED_ID_")) return "rpill-id";
+    if (tok.startsWith("[AMOUNT_")) return "rpill-amount";
+    if (tok.startsWith("[DATE_")) return "rpill-date";
+    return "rpill-url";
+  }
+
+  function highlightRedactLineHtml(line) {
+    const re = /\[(?:REDACTED_[A-Z]+_\d+|AMOUNT_\d+|DATE_[A-Z_]+_\d+|STRIPPED_[A-Z]+)\]/g;
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      if (m.index > last) out += esc(line.slice(last, m.index));
+      const tok = m[0];
+      out += `<mark class="rpill ${classifyRedactToken(tok)}">${esc(tok)}</mark>`;
+      last = m.index + tok.length;
+    }
+    if (last < line.length) out += esc(line.slice(last));
+    return out || "&nbsp;";
+  }
+
+  function renderRedactBreakdown(counts) {
+    const box = $("redact-breakdown");
+    if (!box) return;
+    if (!counts || typeof counts !== "object") { box.innerHTML = ""; return; }
+    const specs = [
+      ["custom_terms", "自定义词", "rc-term"],
+      ["header_fields", "敏感字段", "rc-field"],
+      ["emails", "邮箱", "rc-email"],
+      ["identifiers", "编号/卡号/电话", "rc-id"],
+      ["amounts", "金额", "rc-amount"],
+      ["dates", "日期", "rc-date"],
+      ["urls_and_ips", "网址/IP", ""],
+    ];
+    const chips = specs
+      .filter(([k]) => Number(counts[k]) > 0)
+      .map(([k, label, cls]) => `<span class="redact-chip ${cls}">${esc(label)} ${Number(counts[k])}</span>`);
+    const stripped = Number(counts.stripped_scripts || 0) + Number(counts.stripped_styles || 0) + Number(counts.stripped_comments || 0);
+    if (stripped > 0) chips.push(`<span class="redact-chip">移除脚本/样式 ${stripped}</span>`);
+    box.innerHTML = chips.join("");
+  }
+
+  function renderRedactHighlightedText() {
+    const wrap = $("redact-text-wrap");
+    if (!wrap) return;
+    const lines = (state.lastRedactedText || "").split("\n");
+    const redactedSet = new Set(Array.isArray(state.lastRedactedLines) ? state.lastRedactedLines : []);
+    const untouchedOnly = Boolean(state.redactUntouchedOnly);
+    const tokenRe = /\[(?:REDACTED_[A-Z]+_\d+|AMOUNT_\d+|DATE_[A-Z_]+_\d+|STRIPPED_[A-Z]+)\]/;
+    const rows = [];
+    let shown = 0;
+    for (let idx = 0; idx < lines.length; idx++) {
+      const ln = idx + 1;
+      const text = lines[idx];
+      const isMeta = text.startsWith("=== ") || text.startsWith("# ") || text.startsWith("<!--") || text === "-->" || text.startsWith("--- ");
+      const hasRedaction = redactedSet.has(ln) || tokenRe.test(text);
+      if (untouchedOnly && (hasRedaction || isMeta || !text.trim())) continue;
+      shown += 1;
+      rows.push(
+        `<div class="redact-line ${hasRedaction ? "is-redacted" : ""} ${isMeta ? "is-meta" : ""}">` +
+        `<span class="redact-ln">${ln}</span>` +
+        `<span class="redact-lt">${highlightRedactLineHtml(text)}</span>` +
+        `</div>`
+      );
+    }
+    if (!rows.length) {
+      wrap.innerHTML = `<div class="redact-empty-filter">${untouchedOnly ? "所有正文中均已命中脱敏替换，没有未替换行。" : "（无脱敏文本输出）"}</div>`;
+    } else {
+      wrap.innerHTML = rows.join("");
+    }
+    wrap.dataset.shownCount = String(shown);
+  }
+
+  function renderRedactView() {
+    const hasVisual = Boolean(state.lastRedactedHtml);
+    const visualBtn = $("btn-redact-mode-visual");
+    if (visualBtn) visualBtn.classList.toggle("hidden", !hasVisual);
+    if (!hasVisual && state.redactViewMode === "visual") {
+      state.redactViewMode = "text";
+    }
+    const mode = state.redactViewMode || (hasVisual ? "visual" : "text");
+    document.querySelectorAll("[data-redact-mode]").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-redact-mode") === mode);
+    });
+    $("redact-text-tools")?.classList.toggle("hidden", mode !== "text");
+    $("redact-visual-wrap")?.classList.toggle("hidden", mode !== "visual");
+    $("redact-text-wrap")?.classList.toggle("hidden", mode !== "text");
+    $("redact-raw-wrap")?.classList.toggle("hidden", mode !== "raw");
+
+    if (mode === "visual" && hasVisual) {
+      const box = $("redact-visual-wrap");
+      if (box) {
+        const iframe = document.createElement("iframe");
+        iframe.setAttribute("sandbox", "");
+        iframe.title = "脱敏可视化排版预览";
+        iframe.srcdoc = state.lastRedactedHtml;
+        box.innerHTML = "";
+        box.appendChild(iframe);
+      }
+    } else if (mode === "text") {
+      renderRedactHighlightedText();
+    } else if (mode === "raw" && state.selectedSourceId) {
+      const rawBox = $("redact-raw-wrap");
+      if (rawBox && rawBox.dataset.rawLoadedSid !== state.selectedSourceId) {
+        const item = (state.workspace?.items || []).find((i) => i.source_id === state.selectedSourceId);
+        if (item) {
+          rawBox.dataset.rawLoadedSid = item.source_id;
+          loadAuthedPreviewInto(rawBox, item);
+        }
+      }
+    }
+  }
+
+  async function runSourceRedaction() {
+    const reqSid = state.selectedSourceId;
+    if (!reqSid) return;
+    const terms = ($("redact-custom-terms").value || "").split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+    const btn = $("btn-run-redact");
+    const origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "生成中…";
+    try {
+      const res = await api("POST", "/api/sources/redact", { source_id: reqSid, redact_terms: terms });
+      if (state.selectedSourceId !== reqSid) return;
+      const firstForSource = state.lastRedactedSourceId !== reqSid;
+      state.lastRedactedSourceId = reqSid;
+      state.lastRedactedText = res.redacted_text || "";
+      state.lastRedactedHtml = typeof res.preview_html === "string" && res.preview_html.trim() ? res.preview_html : null;
+      state.lastRedactedLines = Array.isArray(res.redacted_lines) ? res.redacted_lines : [];
+      state.lastRedactedCounts = res.counts || null;
+      if (firstForSource) {
+        state.redactViewMode = state.lastRedactedHtml ? "visual" : "text";
+      }
+      const total = Number(res.total_redactions || 0);
+      $("redact-stats").textContent = `已完成本地脱敏：共替换 ${total} 处敏感信息（不影响原件）。请扫一眼确认无个人姓名或地址残留。`;
+      renderRedactBreakdown(state.lastRedactedCounts);
+      $("redact-result-wrap").classList.remove("hidden");
+      renderRedactView();
+    } catch (err) {
+      if (state.selectedSourceId === reqSid) showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = state.lastRedactedSourceId === state.selectedSourceId ? "刷新脱敏预览" : origLabel;
     }
   }
 
@@ -9370,21 +9541,40 @@
     });
 
     // Redact & Exports
-    $("btn-run-redact").addEventListener("click", async () => {
-      if (!state.selectedSourceId) return;
-      const terms = ($("redact-custom-terms").value || "").split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
-      const btn = $("btn-run-redact"); btn.disabled = true;
-      try {
-        const res = await api("POST", "/api/sources/redact", { source_id: state.selectedSourceId, redact_terms: terms });
-        state.lastRedactedText = res.redacted_text || "";
-        $("redact-stats").textContent = `已完成脱敏：共替换 ${res.total_redactions || 0} 处敏感信息（不影响原件）`;
-        $("redact-output").textContent = state.lastRedactedText;
-        $("redact-result-wrap").classList.remove("hidden");
-      } catch (err) { showToast(err.message, "error"); }
-      finally { btn.disabled = false; }
+    $("btn-run-redact").addEventListener("click", runSourceRedaction);
+    $("redact-custom-terms")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runSourceRedaction();
+      }
+    });
+    document.querySelectorAll("[data-redact-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = btn.getAttribute("data-redact-mode") || "text";
+        if (m === "visual" && !state.lastRedactedHtml) return;
+        state.redactViewMode = m;
+        renderRedactView();
+      });
+    });
+    $("chk-redact-untouched")?.addEventListener("change", (e) => {
+      state.redactUntouchedOnly = Boolean(e.target.checked);
+      if (state.redactViewMode === "text") renderRedactHighlightedText();
+    });
+    $("btn-redact-add-sel")?.addEventListener("click", () => {
+      const sel = (window.getSelection ? window.getSelection().toString() : "").trim();
+      if (!sel) { showToast("请先在下方文本中用鼠标划选要隐藏的词", "info"); return; }
+      if (sel.length > 120 || /\r|\n/.test(sel)) { showToast("请划选单个短语或词条（不要跨多行）", "info"); return; }
+      if (/^\[(?:REDACTED_|AMOUNT_|DATE_|STRIPPED_)/.test(sel)) { showToast("选中内容已经是脱敏占位符了", "info"); return; }
+      const inp = $("redact-custom-terms");
+      const existing = (inp.value || "").split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+      if (!existing.some((t) => t.toLowerCase() === sel.toLowerCase())) {
+        existing.push(sel);
+        inp.value = existing.join(", ");
+      }
+      runSourceRedaction();
     });
     $("btn-copy-redact").addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(state.lastRedactedText); showToast("脱敏内容已复制", "ok"); } catch (_) { showToast("请点下载 .txt", "error"); }
+      try { await navigator.clipboard.writeText(state.lastRedactedText); showToast("脱敏文本已复制", "ok"); } catch (_) { showToast("请点下载 .txt", "error"); }
     });
     $("btn-dl-redact").addEventListener("click", () => downloadTextFile("subvault-redacted-template.txt", state.lastRedactedText));
 

@@ -1000,18 +1000,40 @@
       </div>
 
       <div id="dpane-redact" class="dpane hidden">
-        <p class="folio-p" style="margin-bottom:14px">自动隐藏姓名、邮箱、电话、卡号、订单号和金额，方便截图或发给别人排查。</p>
-        <label class="field" style="margin-bottom:12px">
-          <span>额外隐藏的词（可选，用逗号隔开）</span>
-          <input id="redact-custom-terms" type="text" placeholder="如 张三, 某某科技有限公司">
-        </label>
-        <button id="btn-run-redact" class="btn btn-ink btn-sm" type="button">生成脱敏预览</button>
+        <p class="folio-p" style="margin-bottom:12px">自动隐藏姓名、邮箱、电话、卡号、订单号、日期和金额；全程本地处理，不影响原件。</p>
+        <div class="redact-controls">
+          <label class="field" style="flex:1;min-width:0">
+            <span>额外隐藏的词（可选，用逗号隔开，按回车立即刷新）</span>
+            <input id="redact-custom-terms" type="text" placeholder="如 张三, 某某科技有限公司, 你的英文名或地址">
+          </label>
+          <button id="btn-run-redact" class="btn btn-ink btn-sm" type="button" style="align-self:flex-end">生成脱敏预览</button>
+        </div>
         <div id="redact-result-wrap" class="hidden" style="margin-top:14px">
-          <div id="redact-stats" class="inline-banner" style="margin-bottom:10px"></div>
-          <pre id="redact-output" class="code-sheet"></pre>
-          <div class="btn-row">
-            <button id="btn-copy-redact" class="btn btn-soft btn-sm" type="button">复制脱敏内容</button>
-            <button id="btn-dl-redact" class="btn btn-soft btn-sm" type="button">下载 .txt</button>
+          <div id="redact-stats" class="inline-banner" style="margin-bottom:8px"></div>
+          <div id="redact-breakdown" class="redact-breakdown"></div>
+          <div class="redact-toolbar">
+            <div class="seg-pill compact" id="redact-mode-seg" role="tablist" aria-label="脱敏预览视图">
+              <button type="button" class="seg-btn active" data-redact-mode="visual" id="btn-redact-mode-visual">可视化排版</button>
+              <button type="button" class="seg-btn" data-redact-mode="text" id="btn-redact-mode-text">高亮文本</button>
+              <button type="button" class="seg-btn" data-redact-mode="raw" id="btn-redact-mode-raw">对照原件</button>
+            </div>
+            <div class="redact-text-tools hidden" id="redact-text-tools">
+              <label class="check-row" style="font-size:12px;margin:0">
+                <input type="checkbox" id="chk-redact-untouched">
+                <span>仅看未替换行</span>
+              </label>
+              <button type="button" id="btn-redact-add-sel" class="btn btn-soft btn-xs" title="在下方高亮文本中划选漏网的姓名/地址等词后点击，立刻追加隐藏">隐藏选中词</button>
+            </div>
+          </div>
+          <div id="redact-visual-wrap" class="preview-frame redact-visual-frame hidden"></div>
+          <div id="redact-text-wrap" class="redact-text-sheet hidden"></div>
+          <div id="redact-raw-wrap" class="preview-frame hidden"></div>
+          <div class="redact-export-row">
+            <div class="btn-row">
+              <button id="btn-copy-redact" class="btn btn-ink btn-sm" type="button">复制脱敏文本</button>
+              <button id="btn-dl-redact" class="btn btn-soft btn-sm" type="button">下载 .txt</button>
+            </div>
+            <span class="redact-export-hint">复制与下载均为纯文本脱敏模板，已移除脚本与原始附件</span>
           </div>
         </div>
       </div>
