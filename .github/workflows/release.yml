@@ -47,7 +47,7 @@ jobs:
           SUBVAULT_GIT_SHA: ${{ github.sha }}
         run: |
           python3 synthetic/generate_corpus.py --check
-          node --check app/app.js
+          for f in app/app.js app/js/*.js; do node --check "$f" || exit 1; done
           cargo fetch --locked
           cargo fmt --check
           cargo clippy --lib --bins --locked -- -D warnings
@@ -94,7 +94,7 @@ jobs:
         run: python synthetic/generate_corpus.py --check
 
       - name: Check workbench frontend syntax
-        run: node --check app/app.js
+        run: Get-ChildItem app/app.js, app/js/*.js | ForEach-Object { node --check $_.FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 
       - name: Check Clippy lints on Windows (lib & binary)
         run: cargo clippy --lib --bins --locked -- -D warnings

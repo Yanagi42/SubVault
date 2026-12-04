@@ -1,0 +1,291 @@
+/* ==========================================================================
+   Batch Import Summary Banner, CSV Enhancements, Triage Ergonomics & Lightbox
+   ========================================================================== */
+
+.import-summary {
+  margin-bottom: 16px;
+  padding: 13px 16px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.isum-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.isum-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.isum-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-right: 2px;
+}
+.isum-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.isum-tip {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.isum-details {
+  border-top: 1px solid var(--divider);
+  padding-top: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.isum-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink-2);
+  user-select: none;
+}
+.isum-details summary:hover { color: var(--ink); }
+.isum-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.isum-list li {
+  word-break: break-word;
+}
+.isum-list li.err { color: var(--rose); }
+
+/* CSV Workspace & Drawer Enhancements */
+.csv-trunc-banner {
+  padding: 9px 20px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  border-bottom: 1px solid var(--amber-border);
+  font-size: 12px;
+  font-weight: 600;
+}
+.csv-meta-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.csv-unmarked {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber);
+  margin-left: 4px;
+}
+.csv-soft-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.csv-soft-link {
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.csv-soft-link:hover { color: var(--ink); }
+
+/* Triage Ergonomics */
+.triage-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.triage-reason-note {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--blue-bg);
+  color: var(--blue);
+  border: 1px solid var(--blue-border);
+  font-size: 12px;
+  font-weight: 500;
+  margin-bottom: 12px;
+}
+.cand-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--recessed-soft);
+  border: 1px solid var(--divider);
+  margin-bottom: 12px;
+}
+.cand-box-lbl {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-2);
+}
+.cand-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cand-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--blue-border);
+  background: var(--blue-bg);
+  color: var(--blue);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 0.14s, color 0.14s, border-color 0.14s, transform 0.1s;
+}
+.cand-chip:hover {
+  background: var(--blue);
+  color: #ffffff;
+  border-color: var(--blue);
+}
+.cand-chip.active {
+  background: var(--blue);
+  color: #ffffff;
+  border-color: var(--blue);
+}
+.cand-chip small {
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+.triage-danger {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+  text-align: center;
+}
+.ds-prov-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--blue);
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.ds-prov-link:hover { opacity: 0.82; }
+
+/* Receipt Image Click-to-Zoom Lightbox */
+.preview-frame img.zoomable-img {
+  cursor: zoom-in;
+  transition: transform 0.18s var(--ease), box-shadow 0.18s var(--ease);
+}
+.preview-frame img.zoomable-img:hover {
+  transform: scale(1.015);
+  box-shadow: var(--shadow-lift);
+}
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 115;
+  background: rgba(11, 13, 18, 0.88);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  animation: fadeIn 0.16s var(--ease);
+}
+.lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  background: rgba(17, 20, 28, 0.84);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f3f5f8;
+  flex-shrink: 0;
+}
+.lightbox-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.lightbox-close {
+  color: #e5e7eb;
+}
+.lightbox-close:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+.lightbox-stage {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.lightbox-stage.is-zoomed {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.lightbox-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 10px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  cursor: zoom-in;
+  background: #ffffff;
+}
+.lightbox-stage.is-zoomed img {
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  cursor: zoom-out;
+}
+
+@media (max-width: 1024px) {
+  .ins-norm-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .hero-norm-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .hero-norm-cell { padding-left: 0; border-left: none; padding-top: 8px; border-top: 1px solid var(--divider); }
+  .hero-norm-cell:first-child { padding-top: 0; border-top: none; }
+  .fx-rates-grid { grid-template-columns: minmax(0, 1fr); }
+  .ins-norm-kpis { grid-template-columns: minmax(0, 1fr); }
+}
+

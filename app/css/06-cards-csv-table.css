@@ -1,0 +1,415 @@
+/* ==========================================================================
+   TACTILE ASSET OBJECT CARDS (Distinct Materiality per Asset Kind!)
+   ========================================================================== */
+
+.brand-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #ffffff;
+  flex-shrink: 0;
+  letter-spacing: -0.02em;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 1px var(--hairline);
+  transition: transform 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.brand-badge-sm { width: 30px; height: 30px; border-radius: 9px; font-size: 11px; }
+
+.object-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(318px, 1fr));
+  gap: 14px;
+}
+.object-gallery.wide-grid {
+  grid-template-columns: repeat(auto-fill, minmax(430px, 1fr));
+  gap: 16px;
+}
+.object-gallery.solo-grid {
+  grid-template-columns: minmax(0, 680px);
+}
+
+.obj-card {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-lg);
+  padding: 17px 18px 14px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  transition: transform 0.22s var(--ease), box-shadow 0.22s var(--ease), border-color 0.16s, background 0.16s;
+}
+.obj-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-lift);
+  border-color: var(--hairline-strong);
+  background: var(--surface-elevated);
+}
+
+/* 1. Subscription Rhythm Card — Refined left color spine */
+.obj-card.kind-subscription {
+  padding-left: 22px;
+}
+.obj-spine {
+  position: absolute;
+  left: 0;
+  top: 15px;
+  bottom: 15px;
+  width: 3.5px;
+  border-radius: 0 4px 4px 0;
+}
+
+/* 2. License Metallic Serial Plaque — Subtle specular top edge (light & dark safe) */
+.obj-card.kind-license {
+  background: var(--surface-plaque);
+  box-shadow: var(--shadow-card), var(--top-highlight);
+}
+
+/* 3. Hardware Spec Card */
+.obj-card.kind-hardware {
+  background: var(--surface);
+}
+
+/* 4. Reimbursable Ticket Stub — Tear-off line sits right above the bottom stub */
+.obj-card.kind-reimbursable .ticket-divider {
+  position: relative;
+  height: 1px;
+  margin: auto -18px 0;
+  border-top: 1.5px dashed var(--hairline-strong);
+}
+.obj-card.kind-reimbursable .oc-foot {
+  margin-top: 0;
+}
+.obj-card.kind-reimbursable .ticket-divider::before,
+.obj-card.kind-reimbursable .ticket-divider::after {
+  content: "";
+  position: absolute;
+  top: -8px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+}
+.obj-card.kind-reimbursable .ticket-divider::before { left: -8px; }
+.obj-card.kind-reimbursable .ticket-divider::after { right: -8px; }
+
+/* 5. General Filing Slip */
+.obj-card.kind-general {
+  background: var(--surface-tint);
+}
+
+/* Compact Horizontal Filing Strip (Auxiliary CSV, Missing Amount, Expired History) */
+.stage-section {
+  margin-top: 22px;
+}
+.stage-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  padding: 0 2px;
+}
+.stage-section-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.filing-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.filing-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 16px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--shadow-xs);
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, transform 0.14s;
+}
+.filing-strip:hover {
+  border-color: var(--hairline-strong);
+  background: var(--surface-elevated);
+  transform: translateY(-1px);
+}
+.filing-left { display: flex; align-items: center; gap: 11px; min-width: 0; flex: 1; }
+.filing-title { font-size: 13.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filing-meta { font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filing-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+
+/* Dedicated Full-Width CSV Statement Workspace */
+.csv-workspace-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.csv-ws-card {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xl);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+.csv-ws-head {
+  padding: 16px 20px;
+  background: var(--surface-tint);
+  border-bottom: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.csv-ws-id { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.csv-ws-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.csv-ws-table { width: 100%; border-collapse: collapse; }
+.csv-ws-table th {
+  text-align: left;
+  padding: 10px 18px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface);
+}
+.csv-ws-table td {
+  padding: 11px 18px;
+  border-bottom: 1px solid var(--divider);
+  font-size: 13px;
+  vertical-align: middle;
+}
+.csv-ws-table tbody tr:last-child td { border-bottom: none; }
+.csv-ws-table tbody tr:hover { background: var(--surface-tint); }
+.csv-ws-table th.right, .csv-ws-table td.right { text-align: right; }
+.csv-ws-foot {
+  padding: 10px 20px;
+  background: var(--surface-tint);
+  border-top: 1px solid var(--divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.csv-ws-foot strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.csv-added-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--green-border);
+  background: var(--green-bg);
+  color: var(--green);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 0.14s;
+}
+.csv-added-btn:hover { filter: brightness(0.95); }
+
+.oc-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.oc-id { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.oc-title { font-size: 15px; font-weight: 700; letter-spacing: -0.015em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-sub { font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.oc-price-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.oc-amount {
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.oc-price-cluster { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.oc-cycle { font-size: 11.5px; font-weight: 600; color: var(--ink-3); }
+
+/* Dieter Rams Tick-Meter for Subscriptions */
+.tick-meter {
+  display: grid;
+  grid-template-columns: repeat(24, 1fr);
+  gap: 3px;
+  height: 7px;
+  align-items: end;
+}
+.tick-bar {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--recessed);
+}
+.tick-bar.filled { background: var(--ink); opacity: 0.78; }
+.tick-bar.filled.blue { background: var(--blue); opacity: 0.85; }
+.tick-bar.filled.muted { background: var(--ink-3); opacity: 0.55; }
+.meter-caption {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  margin-bottom: 5px;
+}
+
+/* Hardware Complication Module (Ring Gauge + Cost Per Day) */
+.hw-instrument {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: var(--r-md);
+  background: var(--recessed-soft);
+}
+.hw-cpd-num {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
+}
+.hw-cpd-sub { font-size: 11.5px; color: var(--ink-2); }
+
+/* License Serial Key Plate */
+.serial-plate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 11px;
+  background: var(--input-bg);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: var(--ink-2);
+}
+.copy-key-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--pill-active-border);
+  background: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.1s, opacity 0.14s, background 0.14s;
+}
+.copy-key-pill:hover { opacity: 0.88; }
+.copy-key-pill.copied { background: var(--green); border-color: var(--green); color: #fff; animation: stampPop 0.4s var(--ease); }
+
+/* Tactile Stamp Control for Reimbursements */
+.stamp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.12s var(--ease), filter 0.12s;
+}
+.stamp-btn:hover { transform: scale(1.03); }
+.stamp-btn.pending { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
+.stamp-btn.submitted { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-border); }
+.stamp-btn.reimbursed { background: var(--green-bg); color: var(--green); border-color: var(--green-border); }
+
+.oc-foot {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.oc-foot.ruled {
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+}
+
+/* Table View */
+.table-sheet {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-card);
+  overflow-x: auto;
+}
+.clean-table { width: 100%; border-collapse: collapse; }
+.clean-table th {
+  text-align: left;
+  padding: 12px 18px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--divider);
+}
+.clean-table th.right, .clean-table td.right { text-align: right; }
+.clean-table td { padding: 13px 18px; border-bottom: 1px solid var(--divider); vertical-align: middle; }
+.clean-table tbody tr:last-child td { border-bottom: none; }
+.clean-table tbody tr { cursor: pointer; transition: background 0.12s; }
+.clean-table tbody tr:hover { background: var(--surface-tint); }
+.tbl-id { display: flex; align-items: center; gap: 10px; }
+.tbl-id strong { display: block; font-size: 13.5px; font-weight: 700; }
+.tbl-id small { display: block; font-size: 11.5px; color: var(--ink-3); }
+
+/* Empty Gallery Invitation */
+.empty-gallery {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xl);
+  padding: 64px 28px;
+  text-align: center;
+  box-shadow: var(--shadow-card);
+}
+.empty-emblem {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 18px;
+  border-radius: 18px;
+  background: var(--recessed-soft);
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.empty-gallery h3 { margin: 0 0 8px; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+.empty-gallery p { margin: 0 auto 24px; max-width: 440px; font-size: 13px; color: var(--ink-2); }
+

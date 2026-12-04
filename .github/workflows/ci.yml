@@ -61,7 +61,7 @@ jobs:
 
       - name: Run Web Demo unit & subpath asset checks
         run: |
-          node --check app/app.js
+          for f in app/app.js app/js/*.js; do node --check "$f" || exit 1; done
           node scripts/test-web.mjs
 
       - name: Build portable release bundle & verify SHA256SUMS
@@ -98,7 +98,7 @@ jobs:
         run: cargo clippy --lib --bins --locked -- -D warnings
 
       - name: Check workbench frontend syntax
-        run: node --check app/app.js
+        run: Get-ChildItem app/app.js, app/js/*.js | ForEach-Object { node --check $_.FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 
       - name: Run Windows native unit & integration test suites
         env:

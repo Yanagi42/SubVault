@@ -1,0 +1,245 @@
+/* ==========================================================================
+   SubVault — "Daylight Folio & Tactile Asset Objects"
+   Inspired by Dieter Rams, Kinfolk Editorial, Apple Wallet & Craft
+   Light-First Themes: gallery (Default) · paper (Warm Ivory) · night (Obsidian)
+   ========================================================================== */
+
+:root,
+html[data-theme="gallery"] {
+  color-scheme: light;
+  --canvas: #f5f5f2;
+  --canvas-glow: radial-gradient(ellipse 80% 34% at 50% -4%, rgba(37, 99, 235, 0.055), transparent 72%),
+                 radial-gradient(ellipse 46% 30% at 88% 8%, rgba(16, 185, 129, 0.045), transparent 68%);
+  --surface: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-tint: #fafaf8;
+  --surface-plaque: linear-gradient(155deg, #ffffff 0%, #f4f6fa 100%);
+  --recessed: #eeefe9;
+  --recessed-soft: #f5f5f1;
+  --seg-track: #eeefe9;
+  --seg-thumb: #ffffff;
+  --input-bg: #ffffff;
+  --dock-glass: rgba(255, 255, 255, 0.8);
+  --masthead-glass: rgba(245, 245, 242, 0.84);
+
+  --hairline: rgba(17, 19, 24, 0.075);
+  --hairline-strong: rgba(17, 19, 24, 0.14);
+  --divider: rgba(17, 19, 24, 0.06);
+  --top-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+
+  --ink: #111318;
+  --ink-2: #434c5a;
+  --ink-3: #5c6475;
+
+  --btn-ink: #14171f;
+  --btn-ink-hover: #252a36;
+  --btn-ink-fg: #ffffff;
+  --pill-active-bg: #14171f;
+  --pill-active-fg: #ffffff;
+  --pill-active-border: #14171f;
+
+  --focus: #2563eb;
+  --focus-ring: rgba(37, 99, 235, 0.16);
+
+  --blue: #2563eb;
+  --blue-bg: #eff6ff;
+  --blue-border: rgba(37, 99, 235, 0.2);
+  --green: #059669;
+  --green-bg: #ecfdf5;
+  --green-border: rgba(5, 150, 105, 0.22);
+  --amber: #b45309;
+  --amber-bg: #fffbeb;
+  --amber-border: rgba(180, 83, 9, 0.24);
+  --rose: #dc2626;
+  --rose-bg: #fef2f2;
+  --rose-border: rgba(220, 38, 38, 0.2);
+  --iris: #6d28d9;
+  --iris-bg: #f5f3ff;
+  --iris-border: rgba(109, 40, 217, 0.2);
+
+  --toast-bg: #14171f;
+  --toast-fg: #ffffff;
+  --cal-real-bg: #14171f;
+  --cal-real-fg: #ffffff;
+  --cal-real-border: transparent;
+  --backdrop-modal: rgba(17, 19, 24, 0.28);
+  --backdrop-drawer: rgba(17, 19, 24, 0.22);
+
+  --code-bg: #14171f;
+  --code-fg: #e5e7eb;
+
+  --shadow-xs: 0 1px 2px rgba(17, 19, 24, 0.04);
+  --shadow-card: 0 1px 2px rgba(17, 19, 24, 0.03), 0 10px 28px -10px rgba(17, 19, 24, 0.065);
+  --shadow-lift: 0 6px 18px -4px rgba(17, 19, 24, 0.07), 0 20px 38px -14px rgba(17, 19, 24, 0.11);
+  --shadow-float: 0 24px 64px -16px rgba(17, 19, 24, 0.18), 0 4px 16px rgba(17, 19, 24, 0.06);
+
+  --door-a: #f6f7f3;
+  --door-b: #e2e4dd;
+  --door-seam: rgba(17, 19, 24, 0.2);
+  --door-rivet: rgba(17, 19, 24, 0.18);
+  --door-plate: #ffffff;
+  --hl-color: rgba(37, 99, 235, 0.16);
+}
+
+html[data-theme="paper"] {
+  color-scheme: light;
+  --canvas: #f8f4ed;
+  --canvas-glow: radial-gradient(ellipse 75% 35% at 50% -6%, rgba(180, 83, 9, 0.06), transparent 72%),
+                 radial-gradient(ellipse 46% 30% at 86% 10%, rgba(15, 118, 110, 0.045), transparent 68%);
+  --surface: #fffdf9;
+  --surface-elevated: #fffdf9;
+  --surface-tint: #faf6ee;
+  --surface-plaque: linear-gradient(155deg, #fffdf9 0%, #f5efe4 100%);
+  --recessed: #eee7db;
+  --recessed-soft: #f5efe5;
+  --seg-track: #eee7db;
+  --seg-thumb: #fffdf9;
+  --input-bg: #fffdf9;
+  --dock-glass: rgba(255, 253, 249, 0.84);
+  --masthead-glass: rgba(248, 244, 237, 0.86);
+
+  --hairline: rgba(31, 27, 24, 0.085);
+  --hairline-strong: rgba(31, 27, 24, 0.16);
+  --divider: rgba(31, 27, 24, 0.065);
+  --top-highlight: inset 0 1px 0 rgba(255, 253, 249, 0.9);
+
+  --ink: #1f1b18;
+  --ink-2: #4f4740;
+  --ink-3: #665c53;
+
+  --btn-ink: #1f1b18;
+  --btn-ink-hover: #332d28;
+  --btn-ink-fg: #fffdf9;
+  --pill-active-bg: #1f1b18;
+  --pill-active-fg: #fffdf9;
+  --pill-active-border: #1f1b18;
+
+  --focus: #0f6b58;
+  --focus-ring: rgba(15, 107, 88, 0.16);
+
+  --blue: #1d4ed8;
+  --blue-bg: #eff6ff;
+  --blue-border: rgba(29, 78, 216, 0.2);
+  --green: #047857;
+  --green-bg: #ecfdf5;
+  --green-border: rgba(4, 120, 87, 0.22);
+  --amber: #b45309;
+  --amber-bg: #fef7e0;
+  --amber-border: rgba(180, 83, 9, 0.24);
+  --rose: #be123c;
+  --rose-bg: #fff1f2;
+  --rose-border: rgba(190, 18, 60, 0.2);
+  --iris: #6d28d9;
+  --iris-bg: #f5f3ff;
+  --iris-border: rgba(109, 40, 217, 0.2);
+
+  --toast-bg: #1f1b18;
+  --toast-fg: #fffdf9;
+  --cal-real-bg: #1f1b18;
+  --cal-real-fg: #fffdf9;
+  --cal-real-border: transparent;
+  --backdrop-modal: rgba(31, 27, 24, 0.28);
+  --backdrop-drawer: rgba(31, 27, 24, 0.22);
+
+  --code-bg: #1f1b18;
+  --code-fg: #f3efe9;
+
+  --shadow-xs: 0 1px 2px rgba(31, 27, 24, 0.04);
+  --shadow-card: 0 1px 2px rgba(31, 27, 24, 0.03), 0 10px 28px -10px rgba(31, 27, 24, 0.07);
+  --shadow-lift: 0 6px 18px -4px rgba(31, 27, 24, 0.08), 0 20px 38px -14px rgba(31, 27, 24, 0.12);
+  --shadow-float: 0 24px 64px -16px rgba(31, 27, 24, 0.18), 0 4px 16px rgba(31, 27, 24, 0.06);
+
+  --door-a: #fbf6ec;
+  --door-b: #e7ddcb;
+  --door-seam: rgba(31, 27, 24, 0.2);
+  --door-rivet: rgba(31, 27, 24, 0.18);
+  --door-plate: #fffdf9;
+  --hl-color: rgba(180, 83, 9, 0.16);
+}
+
+html[data-theme="night"] {
+  color-scheme: dark;
+  --canvas: #0d0e11;
+  --canvas-glow: radial-gradient(ellipse 74% 38% at 50% -8%, rgba(99, 102, 241, 0.11), transparent 72%),
+                 radial-gradient(ellipse 42% 28% at 88% 8%, rgba(16, 185, 129, 0.055), transparent 66%);
+  --surface: #15171c;
+  --surface-elevated: #1b1e25;
+  --surface-tint: #191c22;
+  --surface-plaque: linear-gradient(155deg, #1d212b 0%, #151820 100%);
+  --recessed: #222630;
+  --recessed-soft: #1a1d25;
+  --seg-track: #0f1116;
+  --seg-thumb: #272c38;
+  --input-bg: #101217;
+  --dock-glass: rgba(24, 27, 34, 0.8);
+  --masthead-glass: rgba(13, 14, 17, 0.8);
+
+  --hairline: rgba(255, 255, 255, 0.078);
+  --hairline-strong: rgba(255, 255, 255, 0.145);
+  --divider: rgba(255, 255, 255, 0.065);
+  --top-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.065);
+
+  --ink: #eceef2;
+  --ink-2: #b4bccb;
+  --ink-3: #939cb0;
+
+  --btn-ink: #3b82f6;
+  --btn-ink-hover: #2563eb;
+  --btn-ink-fg: #ffffff;
+  --pill-active-bg: #2a2f3c;
+  --pill-active-fg: #f3f5f8;
+  --pill-active-border: rgba(255, 255, 255, 0.14);
+
+  --focus: #60a5fa;
+  --focus-ring: rgba(96, 165, 250, 0.24);
+
+  --blue: #7ab3ff;
+  --blue-bg: rgba(59, 130, 246, 0.14);
+  --blue-border: rgba(96, 165, 250, 0.25);
+  --green: #4ade9a;
+  --green-bg: rgba(16, 185, 129, 0.13);
+  --green-border: rgba(52, 211, 153, 0.24);
+  --amber: #f6c453;
+  --amber-bg: rgba(245, 158, 11, 0.13);
+  --amber-border: rgba(251, 191, 36, 0.25);
+  --rose: #fb7185;
+  --rose-bg: rgba(244, 63, 94, 0.14);
+  --rose-border: rgba(251, 113, 133, 0.26);
+  --iris: #b89cff;
+  --iris-bg: rgba(139, 92, 246, 0.15);
+  --iris-border: rgba(167, 139, 250, 0.28);
+
+  --toast-bg: #232732;
+  --toast-fg: #f1f3f7;
+  --cal-real-bg: rgba(96, 165, 250, 0.16);
+  --cal-real-fg: #d6e6ff;
+  --cal-real-border: rgba(96, 165, 250, 0.30);
+  --backdrop-modal: rgba(5, 6, 8, 0.64);
+  --backdrop-drawer: rgba(5, 6, 8, 0.56);
+
+  --code-bg: #0a0b0e;
+  --code-fg: #cbd5e1;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 4px 20px -4px rgba(0, 0, 0, 0.45);
+  --shadow-lift: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 14px 36px -8px rgba(0, 0, 0, 0.64);
+  --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 28px 68px -12px rgba(0, 0, 0, 0.8);
+
+  --door-a: #1f232d;
+  --door-b: #111319;
+  --door-seam: rgba(255, 255, 255, 0.12);
+  --door-rivet: rgba(255, 255, 255, 0.13);
+  --door-plate: #1b1e26;
+  --hl-color: rgba(129, 140, 248, 0.3);
+}
+
+:root {
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 20px;
+  --r-xl: 24px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
