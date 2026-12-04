@@ -102,7 +102,12 @@ jobs:
       - name: Run Windows pre-release test suites
         env:
           SUBVAULT_GIT_SHA: ${{ github.sha }}
-        run: cargo test --locked --lib --test windows_native --test format6_crypto --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+        run: cargo test --locked --lib --test windows_native --test format6_crypto --test mail_sync_e2e --test import_benchmark --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+
+      - name: Check Windows WebView2 desktop shell (desktop/)
+        env:
+          SUBVAULT_GIT_SHA: ${{ github.sha }}
+        run: cargo check --manifest-path desktop/Cargo.toml --target-dir target --locked
 
       - name: Package Windows portable archive & verify SHA256SUMS
         shell: pwsh

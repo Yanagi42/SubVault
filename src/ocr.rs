@@ -73,6 +73,7 @@ pub fn ocr_scanned_pdf_bytes(
     }
 }
 
+#[cfg(any(windows, test))]
 fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -87,6 +88,7 @@ fn is_cjk_char(ch: char) -> bool {
 /// Reconstructs clean text from WinRT `OcrWord` bounding rectangles so `zh-Hans-CN`
 /// does not leave spurious spaces between CJK characters, digits, currency symbols,
 /// or decimal points (e.g. `实 付 金 额 ： ¥ 2 9 . 9 9` -> `实付金额：¥29.99`).
+#[cfg(any(windows, test))]
 pub(crate) fn reconstruct_ocr_line(words: &[(String, f32, f32, f32)]) -> String {
     let mut out = String::new();
     let mut prev: Option<(&str, f32, f32, f32)> = None; // (text, x, w, h)
@@ -393,6 +395,7 @@ mod tests {
 
     /// Renders crisp black-on-white uppercase ASCII + digits + `$ . :` text into a 24-bit BMP
     /// using a minimal 5x7 bitmap font (zero external dependencies) for offline WinRT OCR testing.
+    #[cfg(windows)]
     fn glyph_5x7(ch: char) -> [u8; 7] {
         match ch {
             '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
@@ -427,6 +430,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn render_text_bmp(lines: &[&str]) -> Vec<u8> {
         let scale = 6usize;
         let char_w = 7 * scale;
