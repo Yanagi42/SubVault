@@ -49,7 +49,7 @@ mod fragment;
 pub(crate) mod html;
 #[path = "pdf.rs"]
 pub(crate) mod pdf;
-#[path = "redact.rs"]
+#[path = "redact/mod.rs"]
 mod redact;
 #[path = "review.rs"]
 mod review;
