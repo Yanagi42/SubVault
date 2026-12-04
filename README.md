@@ -4,7 +4,7 @@
 
 **Keep every subscription plan, promo price jump, invoice PDF, warranty, and software license in one encrypted local vault.**
 
-SubVault combines SHA-256 original file custody with first-class subscription tracking, phased promo/trial pricing, unified currency analytics, and optional read-only multi-mailbox IMAP sync. Everything runs locally on your machine with no cloud server, bank login, or inbox OAuth token.
+SubVault combines SHA-256 original file custody with first-class subscription tracking, phased promo/trial pricing, unified currency analytics, offline Windows WinRT OCR, and optional read-only multi-mailbox IMAP sync. Everything runs locally on your machine by default with no cloud server, bank login, or inbox OAuth token.
 
 [![CI](https://github.com/Yanagi42/SubVault/actions/workflows/ci.yml/badge.svg)](https://github.com/Yanagi42/SubVault/actions/workflows/ci.yml)
 [![Deploy Demo](https://github.com/Yanagi42/SubVault/actions/workflows/pages.yml/badge.svg)](https://github.com/Yanagi42/SubVault/actions/workflows/pages.yml)
@@ -34,20 +34,22 @@ Raw PDFs, emails, statements, and screenshots live untouched in content-addresse
 
 Subscription plans sit in their own encrypted tables (`subscriptions` and `subscription_price_phases`), linked to their supporting receipts:
 - **Real cadences & renewal control:** Weekly, monthly, quarterly, semi-annual, yearly, biennial, or custom (`every N days/weeks/months/years`), with explicit `auto_renew` vs. prepaid passes, personal share splits for shared plans, commitment dates, and one-click `pause` / `cancel` controls.
-- **Phased promo & trial pricing:** Model introductory deals (for example, 3 months at ¥15/mo stepping up to ¥45/mo) or free trials. SubVault projects exact future 12-month cashflow, flags step-up dates on the calendar, suppresses false price-hike alerts on planned transitions, and still catches unexpected hikes or undeclared `$0` trial conversions.
+- **Phased promo & trial pricing:** Model introductory deals manually or let SubVault auto-extract promo-to-regular step-ups (such as 3 months at ¥15/mo stepping up to ¥45/mo, Apple Subscription Confirmed promos, and Google Play receipts) into subscription schedules on import or re-extract without overwriting human edits. SubVault projects exact future 12-month cashflow, flags step-up dates on the calendar, suppresses false price-hike alerts on planned transitions, and still catches unexpected hikes or undeclared `$0` trial conversions.
 - **Proactive Radar:** Surfaces 7-day trial expirations, 14-day promo price step-ups, 7-day upcoming renewals, unexpected price hikes, hardware warranties, pending reimbursements, and real SHA-256 integrity failures.
 
 ### 2. Unified Currency Analytics Without Altering Original Receipts
 Every vault stores its own encrypted base currency (default `CNY`) and editable offline reference rates across 13 currencies (`CNY`, `USD`, `EUR`, `GBP`, `JPY`, `HKD`, `CAD`, `AUD`, `SGD`, `TWD`, `KRW`, `CHF`, `TRY`). Overview totals, Calendar projections, subscription-scoped Insights (with an "exclude reimbursed" toggle so one-off hardware purchases do not distort recurring trends), and the 12-month Cancellation Simulator normalize into one readable headline with an expandable original-currency breakdown. Raw receipts in the Evidence Drawer and every exported file always stay in exact original currencies.
 
-### 3. Local Multi-Format Parsing & Read-Only Multi-Mailbox IMAP
+### 3. Local Multi-Format Parsing, Offline Windows OCR, Classifier & Read-Only IMAP
 Pure-Rust static extractors run locally with bounded memory and no embedded browser or JavaScript engine:
-- **Documents & emails:** Bilingual PDF invoices (`/ObjStm`, PNG/TIFF predictors, `/ToUnicode` Chinese CMaps, Form XObjects, UTF-16BE), Chinese electronic invoices (数电票 `.xml`), HTML5-resilient static email receipts (`UTF-8` / `GB18030` / `UTF-16`), and `.eml` / `.mhtml` packages.
+- **Documents & emails:** Bilingual PDF invoices (`/ObjStm`, PNG/TIFF predictors, `/ToUnicode` Chinese CMaps, Form XObjects, UTF-16BE), Chinese electronic invoices (数电票 `.xml`), HTML5-resilient static email receipts (`UTF-8` / `GB18030` / `UTF-16`), and `.eml` / `.mhtml` packages (including Thunderbird headers and Apple/Google Play promo receipts).
+- **Offline Windows OCR (`src/ocr.rs`):** On Windows, built-in WinRT APIs (`Windows.Media.Ocr` + `Windows.Data.Pdf`, zero bundled model weights, 8 MiB input cap, up to 8 PDF pages by default) recognize bilingual text in receipt screenshots/images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.gif`, `.tiff`) and scanned text-less PDFs using installed Windows OCR language packs, with CJK/numeric bounding-box line reconstruction. Non-Windows builds compile cleanly as a no-op fallback, preserving scanned files intact for Quick Triage manual entry.
 - **Statements:** Structural `.csv` and `.xlsx` statement parser for Alipay, WeChat Pay, PayPal, Stripe, and global bank/card exports, promoting selected rows into ledger items without adopting refunds or closed orders as paid spend.
-- **Optional multi-mailbox IMAP sync:** Connect personal and work mailboxes directly from your machine using app passwords. The client is protocol-level read-only (`EXAMINE` and `BODY.PEEK[...]` only, `rustls` TLS, HTTP `CONNECT` and SOCKS5/SOCKS5h proxy support, 8 MiB per-message cap) and ships with 10 provider presets (Gmail, QQ Mail, 163, 126, iCloud, Tencent Exmail, Ali Exmail, Fastmail, Custom IMAP, plus OAuth2 guidance for Outlook/M365), sequential batch sync across mailboxes, automatic PDF attachment extraction, and CLI `subvault sync-mail --all`.
+- **Optional multi-mailbox IMAP sync & local non-bill classifier:** Connect personal and work mailboxes directly from your machine using app passwords. The client is protocol-level read-only (`EXAMINE` and `BODY.PEEK[...]` only, `rustls` TLS, HTTP `CONNECT` and SOCKS5/SOCKS5h proxy support, 8 MiB per-message cap) and ships with 10 provider presets (Gmail, QQ Mail, 163, 126, iCloud, Tencent Exmail, Ali Exmail, Fastmail, Custom IMAP, plus OAuth2 guidance for Outlook/M365), sequential batch sync across mailboxes, automatic PDF attachment extraction, and CLI `subvault sync-mail --all`. A deterministic pure-Rust bilingual classifier (`src/classifier.rs`, `<1 ms`, biased toward high bill recall) flags likely non-bill emails (OTP/security alerts, newsletters, shipping/social notices) in IMAP preview and Quick Triage batch cleanup without silently dropping ambiguous bills.
+- **Optional grounded AI assist (`src/ai_assist.rs`, off by default):** For tricky receipt layouts, you can opt in to an OpenAI-compatible `/v1/chat/completions` endpoint — local loopback servers (`127.0.0.1` / `localhost` / `[::1]`, e.g., Ollama, LM Studio, `llama.cpp`) work with zero external network traffic, while remote endpoints require both explicit opt-in (`allow_remote = true`) and verified HTTPS (`rustls`, with API keys AEAD-encrypted in vault preferences). AI suggestions are never silently committed as facts: extracted amounts, step-up prices, and dates are verified against the source/OCR text (`grounding`) before pre-filling the workbench form for human review.
 
-### 4. Verifiable Offline Exit, PII Redaction & Native Windows App
-Run the single-binary `subvault-app` browser workbench on `127.0.0.1`, or build the single-file native Windows WebView2 app (`desktop/`, `SubVault.exe`). Export formula-safe Excel `.csv` ledgers or self-contained `.zip`/directory exit packs (`records.json`, `facts.csv`, `manifest.json`, `originals/`) that anyone can verify offline via `subvault verify-package`. When a receipt layout fails to parse, `subvault redact` strips personal identifiers locally before you share a template.
+### 4. Verifiable Offline Exit, Interactive PII Redaction & Native Windows App
+Run the single-binary `subvault-app` browser workbench on `127.0.0.1`, or build the single-file native Windows WebView2 app (`desktop/`, `SubVault.exe`). Export formula-safe Excel `.csv` ledgers or self-contained `.zip`/directory exit packs (`records.json`, `facts.csv`, `manifest.json`, `originals/`) that anyone can verify offline via `subvault verify-package`. When a receipt layout fails to parse, strip personal identifiers locally via the workbench's interactive visual HTML redaction preview (with click/swipe-to-redact term hiding) or CLI `subvault redact` before sharing a template.
 
 ## Inside the Workbench
 
@@ -108,7 +110,7 @@ flowchart LR
         L["Single-Writer Lock<br/>flock / LockFileEx + Journal"]
         C["Format 6 Envelope Crypto<br/>Argon2id + HKDF-SHA256 + XChaCha20-Poly1305"]
         O["Content-Addressed Store<br/>objects/obj_* (SHA-256 / HMAC Dedup)"]
-        E["Pure-Rust Static Extractors<br/>PDF / XML / HTML DOM / MIME / CSV / XLSX"]
+        E["Pure-Rust Extractors & Classifier<br/>PDF / XML / HTML / MIME / CSV / XLSX · WinRT OCR (Win) · Opt-In Grounded AI"]
         D["SQLite 3.46 WAL Ledger<br/>sources · facts · decisions · subscriptions · prefs"]
     end
 
@@ -163,7 +165,8 @@ node --check app/app.js && node scripts/test-web.mjs
 python synthetic/generate_corpus.py --check
 $env:SUBVAULT_GIT_SHA = (git rev-parse HEAD)
 cargo build --release --locked
-cargo test --locked --lib --test windows_native --test format6_crypto --test mail_sync_e2e --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+cargo test --locked --lib --test windows_native --test format6_crypto --test mail_sync_e2e --test import_benchmark --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+cargo check --manifest-path desktop/Cargo.toml --locked
 node --check app/app.js; node scripts/test-web.mjs
 ```
 
@@ -209,7 +212,7 @@ pwsh -File scripts/package-release-windows.ps1
 
 | Path | Purpose |
 | --- | --- |
-| `src/` | Rust vault core: SQLite WAL store, Format 6 AEAD crypto (`crypto.rs`), subscription & phased pricing engine (`subscriptions.rs`), pure-Rust PDF/HTML DOM/MIME/XML/CSV/XLSX extractors, read-only IMAP4rev1 client (`mail_imap.rs`), append-only decision chain, offline exit/verify/review/redact, and loopback `subvault-app` server |
+| `src/` | Rust vault core: SQLite WAL store, Format 6 AEAD crypto (`crypto.rs`), subscription & phased pricing engine (`subscriptions.rs`), pure-Rust PDF/HTML DOM/MIME/XML/CSV/XLSX extractors, offline Windows WinRT OCR (`ocr.rs`), local non-bill classifier (`classifier.rs`), optional source-grounded AI assist (`ai_assist.rs`), read-only IMAP4rev1 client (`mail_imap.rs`), append-only decision chain, offline exit/verify/review/redact, and loopback `subvault-app` server |
 | `app/` | Embedded local workbench frontend (`index.html`, `styles.css`, `app.js`) served on `127.0.0.1` by `subvault-app` |
 | `desktop/` | Native Windows WebView2 single-file desktop wrapper (`tao` + `wry`, synced titlebar theme, `--self-test`) |
 | `tests/` | 28 integration suites (Format 1–6 isolation, AEAD encryption & tamper tests, multi-account IMAP sync, bilingual bills, workbench E2E, PII redaction, crash/fault hooks, Linux `renameat2`, Windows `LockFileEx`/`FileIdInfo`) |
@@ -222,8 +225,8 @@ pwsh -File scripts/package-release-windows.ps1
 
 - **Encryption & Isolation:** Format 6 (`SUBVAULT_VAULT`, `real_data_import=available`) stays strictly isolated from synthetic test Formats 1–5. Passphrase vaults encrypt `objects/`, `staging/`, `journal/`, and sensitive SQLite columns (including plans, preferences, and IMAP credentials) with `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305`, enable `PRAGMA secure_delete = ON`, keep the DEK in `Zeroizing` memory, and build `.zip` exit packs in memory without writing temp plaintext.
 - **Loopback Security:** `subvault-app` binds strictly to `127.0.0.1`, enforces a 256-bit `X-SubVault-Token`, checks `Host`/`Origin`/`Sec-Fetch-Site` and CSP headers, sandboxes HTML receipt previews, and neutralizes Excel CSV formula prefixes.
-- **Cross-Platform Verification:** Tested natively on **Windows 11 NTFS (`x86_64-pc-windows-msvc`)** (153 passing unit & integration tests, `LockFileEx`, 128-bit `FileIdInfo`, atomic `FileRenameInfo`, UNC refusal) and **Linux (`x86_64-unknown-linux-gnu`)** (`flock`, `renameat2(RENAME_NOREPLACE)`, parent fd `fsync`, all 28 integration suites in CI).
-- **Explicit Boundaries in `v0.1.0`:** No bank/card API integration, no OAuth2 inbox connectors (Outlook/M365 accounts that disable app passwords require manual `.eml`/PDF import for now), no OCR on scanned images (preserved intact for Quick Triage manual entry), and no cloud sync server.
+- **Cross-Platform Verification:** Tested natively on **Windows** (171 passing unit & integration tests across 12 suites including `mail_sync_e2e` and `import_benchmark`, `LockFileEx`, 128-bit `FileIdInfo`, atomic `FileRenameInfo`, UNC refusal, plus `desktop/` check in Windows CI) and **Linux (`x86_64-unknown-linux-gnu`)** (`flock`, `renameat2(RENAME_NOREPLACE)`, parent fd `fsync`, all 28 integration suites in CI).
+- **Explicit Boundaries in `v0.1.0`:** No bank/card API integration, no OAuth2 inbox connectors (Outlook/M365 accounts that disable app passwords require manual `.eml`/PDF import for now), offline OCR relies on Windows WinRT APIs (Windows-only, requires installed Windows OCR language packs; Linux/non-Windows platforms preserve scanned images and text-less PDFs intact for Quick Triage manual entry), optional AI assist is disabled by default (loopback models stay local; remote HTTPS endpoints require explicit opt-in and never auto-commit ungrounded facts), and no cloud sync server.
 
 See [`docs/SPEC-zh.md`](./docs/SPEC-zh.md) for the frozen Format 1–4 preservation contract (exit codes `0`–`21`) and [`docs/ROADMAP.md`](./docs/ROADMAP.md) for Formats 5–6 (`EXIT_AUTH = 22`), Windows support, and workbench milestones.
 

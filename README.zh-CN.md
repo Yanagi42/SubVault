@@ -4,7 +4,7 @@
 
 **把你的订阅计划、优惠涨价节点、发票原件、硬件保修和软件密钥收进同一个本地加密金库。**
 
-SubVault 将 SHA-256 原始文件存证与订阅管理合二为一，支持多阶段促销与试用定价、跨币种归一化统计，以及可选的多邮箱只读 IMAP 同步。所有解析、存储与计算都在本机完成，无需云端账号、银行密码或邮箱 OAuth 授权。
+SubVault 将 SHA-256 原始文件存证与订阅管理合二为一，支持多阶段促销与试用定价、跨币种归一化统计、Windows 离线 WinRT OCR 以及可选的多邮箱只读 IMAP 同步。所有解析、存储与计算默认均在本机完成，无需云端账号、银行密码或邮箱 OAuth 授权。
 
 [![CI](https://github.com/Yanagi42/SubVault/actions/workflows/ci.yml/badge.svg)](https://github.com/Yanagi42/SubVault/actions/workflows/ci.yml)
 [![Deploy Demo](https://github.com/Yanagi42/SubVault/actions/workflows/pages.yml/badge.svg)](https://github.com/Yanagi42/SubVault/actions/workflows/pages.yml)
@@ -34,20 +34,22 @@ SubVault 将 SHA-256 原始文件存证与订阅管理合二为一，支持多�
 
 订阅计划独立存放在加密表（`subscriptions` 与 `subscription_price_phases`）中，并与关联账单保持追溯关系：
 - **贴合实际的续费节奏：** 支持周付、月付、季付、半年付、年付、两年付以及自定义周期（每 N 天/周/月/年）；可区分自动续费与到期不续的预付卡，记录多人合租的个人分摊比例与合约锁定期，并支持一键暂停或标记取消续费。
-- **多阶段促销与免费试用：** 直接填写前几期低价（如前 3 个月 ¥15/月、之后恢复 ¥45/月）或免费试用转正计划。系统会推算准确的未来 12 个月实际支出，在日历上标出涨价日期，跳过已知促销恢复原价的误报，同时继续捕捉计划外涨价和未声明的 $0 试用转付费扣款。
+- **多阶段促销与免费试用：** 既可手动填写前几期低价（如前 3 个月 ¥15/月、之后恢复 ¥45/月）或免费试用转正计划，也可在导入或重解析账单时自动提取促销分阶段价格（含 Apple 订阅确认优惠、Google Play 日元/中文收据等）写入订阅计划，且绝不覆盖已有人工编辑。系统会推算准确的未来 12 个月实际支出，在日历上标出涨价日期，跳过已知促销恢复原价的误报，同时继续捕捉计划外涨价和未声明的 $0 试用转付费扣款。
 - **主动预警雷达：** 提前汇总 7 天内试用期到期、14 天内优惠涨价、7 天内即将扣费、异常涨价、硬件保修到期、待报销发票，以及真实的 SHA-256 原件完整性异常。
 
 ### 2. 跨币种归一化统计，同时保留原件真实币种
 每个账本都可保存独立的主统计币种（默认 `CNY`）与 13 种货币的离线参考汇率（`CNY`、`USD`、`EUR`、`GBP`、`JPY`、`HKD`、`CAD`、`AUD`、`SGD`、`TWD`、`KRW`、`CHF`、`TRY`），并在加密账本中一并加密落盘。总览月均、日历月度汇总、默认聚焦周期订阅的统计视图（支持勾选「排除已报销」，避免一次性大额硬件拉扁订阅曲线）以及 12 个月取消模拟器都会折算为主币种展示，点开即可查看原始币种明细。证据抽屉中的原始凭证与所有导出文件始终保持原币种数值不变。
 
-### 3. 纯 Rust 多格式本地解析与多邮箱只读 IMAP 同步
-所有文件解析均由纯 Rust 静态引擎在内存上限内完成，不启动无头浏览器，也不执行脚本：
-- **票据与邮件：** 支持中英文 PDF 发票（含 `/ObjStm`、PNG/TIFF 预测器、`/ToUnicode` 中文字符映射、Form XObjects、UTF-16BE）、中国数电票 `.xml`、容错 HTML5 静态邮件回执（`UTF-8` / `GB18030` / `UTF-16`），以及 `.eml` / `.mhtml` 归档文件。
+### 3. 本地多格式解析、Windows 离线 OCR、非账单分类与只读 IMAP 同步
+静态解析均由纯 Rust 引擎在内存上限内完成，不启动无头浏览器，也不执行脚本：
+- **票据与邮件：** 支持中英文 PDF 发票（含 `/ObjStm`、PNG/TIFF 预测器、`/ToUnicode` 中文字符映射、Form XObjects、UTF-16BE）、中国数电票 `.xml`、容错 HTML5 静态邮件回执（`UTF-8` / `GB18030` / `UTF-16`），以及 `.eml` / `.mhtml` 归档文件（含 Thunderbird 邮件头及 Apple/Google Play 优惠收据）。
+- **Windows 离线 WinRT OCR（`src/ocr.rs`）：** 在 Windows 上调用系统内置 WinRT 接口（`Windows.Media.Ocr` + `Windows.Data.Pdf`，零内置模型体积、单文件上限 8 MiB、扫描 PDF 默认最多 8 页），利用本机已安装的 Windows OCR 语言包离线识别票据截图/图片（`.png`、`.jpg`、`.jpeg`、`.webp`、`.bmp`、`.gif`、`.tiff`）与无文字层的扫描 PDF，并通过词框坐标重建中英文与金额行。非 Windows 平台编译为无副作用回退，原件完整保存，可在待整理队列中手动补录。
 - **交易流水：** 内置结构化 `.csv` / `.xlsx` 对账单解析器，兼容支付宝、微信支付、PayPal、Stripe 及常见国内外银行卡账单；可按行挑选记录加入账本，自动过滤退款与已关闭交易。
-- **可选多邮箱只读 IMAP 同步：** 使用邮箱应用专用密码从本机直连拉取账单邮件。客户端在协议层严格只读（仅发送 `EXAMINE` 与 `BODY.PEEK[...]`，强制 `rustls` TLS 校验证书，支持 HTTP `CONNECT` 与 SOCKS5/SOCKS5h 本地代理，单封上限 8 MiB）。内置 10 个邮箱预设（Gmail、QQ 邮箱、163、126、iCloud、腾讯企业邮、阿里企业邮、Fastmail、自定义 IMAP，以及针对 Outlook/M365 的 OAuth2 说明），支持多邮箱顺序批量同步、PDF 附件自动拆解入库与 CLI 命令 `subvault sync-mail --all`。
+- **可选多邮箱只读 IMAP 同步与本地非账单分类：** 使用邮箱应用专用密码从本机直连拉取账单邮件。客户端在协议层严格只读（仅发送 `EXAMINE` 与 `BODY.PEEK[...]`，强制 `rustls` TLS 校验证书，支持 HTTP `CONNECT` 与 SOCKS5/SOCKS5h 本地代理，单封上限 8 MiB）。内置 10 个邮箱预设（Gmail、QQ 邮箱、163、126、iCloud、腾讯企业邮、阿里企业邮、Fastmail、自定义 IMAP，以及针对 Outlook/M365 的 OAuth2 说明），支持多邮箱顺序批量同步、PDF 附件自动拆解入库与 CLI 命令 `subvault sync-mail --all`。同时内置零依赖纯 Rust 中英文非账单分类器（`src/classifier.rs`，单条耗时低于 1 ms，严格偏向真实账单高召回），在 IMAP 预览与待整理批量清理中标出验证码/安全提醒、营销周报与物流通知，对模糊邮件保持「待确认」不静默丢弃。
+- **可选防幻觉 AI 辅助提取（`src/ai_assist.rs`，默认关闭）：** 遇到复杂版式时可按需开启 OpenAI 兼容 `/v1/chat/completions` 接口：本机回环地址（`127.0.0.1` / `localhost` / `[::1]`，如 Ollama、LM Studio、`llama.cpp`）全程零外网流量；远端接口必须同时满足用户显式勾选允许远端（`allow_remote = true`）与 `rustls` 校验 HTTPS（拒绝远端明文 HTTP，API Key 经 AEAD 加密存入账本偏好且不回显）。AI 建议绝不静默入账——提取的金额、涨价与日期都会先与原件/OCR 正文做原文核验（`grounding`），再预填到工作台表单供人工确认。
 
-### 4. 可验证离线退出、本地脱敏与原生 Windows 桌面版
-既可以直接运行单文件 `subvault-app` 本地工作台（仅监听 `127.0.0.1`），也可以在 Windows 上构建单文件原生 WebView2 桌面应用（`desktop/`，`SubVault.exe`）。你可以随时导出防公式注入的 Excel `.csv` 台账，或生成包含 `records.json`、`facts.csv`、`manifest.json` 和 `originals/` 的离线退出包，并通过 `subvault verify-package` 脱离账本独立验真。遇到版式解析异常需要反馈样本时，`subvault redact` 可在本地一键脱敏个人敏感信息。
+### 4. 可验证离线退出、可视化脱敏与原生 Windows 桌面版
+既可以直接运行单文件 `subvault-app` 本地工作台（仅监听 `127.0.0.1`），也可以在 Windows 上构建单文件原生 WebView2 桌面应用（`desktop/`，`SubVault.exe`）。你可以随时导出防公式注入的 Excel `.csv` 台账，或生成包含 `records.json`、`facts.csv`、`manifest.json` 和 `originals/` 的离线退出包，并通过 `subvault verify-package` 脱离账本独立验真。遇到版式解析异常需要反馈样本时，可在工作台使用可视化 HTML 脱敏预览（支持点选与划选遮盖敏感词）或命令行 `subvault redact` 在本地脱敏个人敏感信息。
 
 ## 工作台界面一览
 
@@ -108,7 +110,7 @@ flowchart LR
         L["单写者文件锁<br/>flock / LockFileEx + 幂等日志"]
         C["Format 6 信封加密<br/>Argon2id + HKDF-SHA256 + XChaCha20-Poly1305"]
         O["内容寻址对象库<br/>objects/obj_* (SHA-256 / HMAC 防重)"]
-        E["纯 Rust 静态解析器<br/>PDF / XML / HTML DOM / MIME / CSV / XLSX"]
+        E["纯 Rust 解析与本地分类器<br/>PDF / XML / HTML / MIME / CSV / XLSX · WinRT OCR (Win) · 可选防幻觉 AI"]
         D["SQLite 3.46 WAL 台账<br/>sources · facts · decisions · subscriptions · prefs"]
     end
 
@@ -163,7 +165,8 @@ node --check app/app.js && node scripts/test-web.mjs
 python synthetic/generate_corpus.py --check
 $env:SUBVAULT_GIT_SHA = (git rev-parse HEAD)
 cargo build --release --locked
-cargo test --locked --lib --test windows_native --test format6_crypto --test mail_sync_e2e --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+cargo test --locked --lib --test windows_native --test format6_crypto --test mail_sync_e2e --test import_benchmark --test redact --test real_bills --test workbench_e2e --test pdf_bill --test verify_package --test review_sheet --test review_snapshot -- --test-threads=1
+cargo check --manifest-path desktop/Cargo.toml --locked
 node --check app/app.js; node scripts/test-web.mjs
 ```
 
@@ -209,7 +212,7 @@ pwsh -File scripts/package-release-windows.ps1
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/` | Rust 核心引擎：SQLite WAL 存储、Format 6 AEAD 加密（`crypto.rs`）、订阅与阶段定价计算（`subscriptions.rs`）、PDF/HTML DOM/MIME/XML/CSV/XLSX 静态解析器、只读 IMAP4rev1 客户端（`mail_imap.rs`）、追加式人工决策链、离线退出/验真/复核/脱敏模块，以及本地回环 `subvault-app` 服务 |
+| `src/` | Rust 核心引擎：SQLite WAL 存储、Format 6 AEAD 加密（`crypto.rs`）、订阅与阶段定价计算（`subscriptions.rs`）、PDF/HTML DOM/MIME/XML/CSV/XLSX 静态解析器、Windows 离线 WinRT OCR（`ocr.rs`）、本地非账单分类器（`classifier.rs`）、可选原文核验 AI 辅助（`ai_assist.rs`）、只读 IMAP4rev1 客户端（`mail_imap.rs`）、追加式人工决策链、离线退出/验真/复核/脱敏模块，以及本地回环 `subvault-app` 服务 |
 | `app/` | 内嵌本地图形工作台前端（`index.html`、`styles.css`、`app.js`），由 `subvault-app` 仅在 `127.0.0.1` 提供服务 |
 | `desktop/` | 原生 Windows WebView2 单文件桌面外壳（`tao` + `wry`，标题栏主题同步与 `--self-test` 自检） |
 | `tests/` | 28 套集成与回归测试（Format 1–6 隔离、AEAD 加密与篡改验证、多邮箱 IMAP 同步、中英文真实账单、工作台 E2E、PII 脱敏、崩溃恢复钩子、Linux `renameat2` 与 Windows `LockFileEx`/`FileIdInfo`） |
@@ -222,8 +225,8 @@ pwsh -File scripts/package-release-windows.ps1
 
 - **加密与格式隔离：** 面向真实数据的 Format 6（`SUBVAULT_VAULT`）与合成测试用的 Format 1–5 严格隔离。密码模式下，`objects/`、`staging/`、`journal/` 与 SQLite 敏感列（含订阅计划、偏好汇率与邮箱授权码）全部通过 `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` 加密，开启 `PRAGMA secure_delete = ON`，数据密钥驻留于 `Zeroizing` 内存，`.zip` 导出全程在内存中完成，不落明文临时文件。
 - **本地回环安全：** `subvault-app` 仅绑定 `127.0.0.1`，强制校验 256 位 `X-SubVault-Token`、`Host`/`Origin`/`Sec-Fetch-Site` 与 CSP 策略；邮件 HTML 预览运行在沙箱内；Excel `.csv` 导出自动转义危险公式前缀。
-- **双平台实测验证：** 在 **Windows 11 NTFS (`x86_64-pc-windows-msvc`)** 上原生通过 153 项单元与集成测试（覆盖 `LockFileEx`、128 位 `FileIdInfo`、原子 `FileRenameInfo` 发布及 UNC 共享路径拒收），在 **Linux (`x86_64-unknown-linux-gnu`)** CI 上运行全部 28 套集成测试（覆盖 `flock`、`renameat2(RENAME_NOREPLACE)` 与父目录 `fsync`）。
-- **`v0.1.0` 明确边界：** 不接入银行卡 API；暂不支持强制 OAuth2 的邮箱直连（已停用应用密码的 Outlook/M365 账号目前需手动导入 `.eml` 或 PDF）；扫描件与截图不做 OCR（原件完整保存，可在待整理队列中快速补录）；不提供云端同步服务。
+- **双平台实测验证：** 在 **Windows** 上原生通过 171 项单元与集成测试（覆盖 `mail_sync_e2e`、`import_benchmark`、`LockFileEx`、128 位 `FileIdInfo`、原子 `FileRenameInfo` 发布及 UNC 共享路径拒收，Windows CI 同时校验 `desktop/` 编译），在 **Linux (`x86_64-unknown-linux-gnu`)** CI 上运行全部 28 套集成测试（覆盖 `flock`、`renameat2(RENAME_NOREPLACE)` 与父目录 `fsync`）。
+- **`v0.1.0` 明确边界：** 不接入银行卡 API；暂不支持强制 OAuth2 的邮箱直连（已停用应用密码的 Outlook/M365 账号目前需手动导入 `.eml` 或 PDF）；离线 OCR 基于 Windows WinRT API（仅限 Windows 且依赖系统已安装的 OCR 语言包，Linux 等非 Windows 平台保持原件完整保存并在待整理队列中手动补录）；AI 辅助默认关闭（本机回环模型不连外网，远端 HTTPS 需显式授权且绝不自动写入未经原文核验的事实）；不提供云端同步服务。
 
 冻结的 Format 1–4 存证核心契约（退出码 `0–21`）见 [`docs/SPEC-zh.md`](./docs/SPEC-zh.md)；Format 5–6（`EXIT_AUTH = 22`）、Windows 适配与工作台演进记录见 [`docs/ROADMAP.md`](./docs/ROADMAP.md)。
 
